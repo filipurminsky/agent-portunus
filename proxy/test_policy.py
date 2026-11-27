@@ -354,8 +354,18 @@ class ShippedPolicyTests(unittest.TestCase):
 
     def test_expected(self):
         allow = [
+            # every write Claude Code made in a logged-in session (strict mode)
             ("api.anthropic.com", "POST", "/v1/messages"),
+            ("api.anthropic.com", "POST", "/v1/messages/count_tokens"),
+            ("api.anthropic.com", "POST", "/api/event_logging/v2/batch"),
+            ("api.anthropic.com", "POST", "/api/eval/sdk-AbC123"),
+            ("api.anthropic.com", "POST", "/v1/privacy-consents/check"),
+            ("api.anthropic.com", "POST", "/api/artifacts/mcp"),
+            ("api.anthropic.com", "GET", "/api/oauth/profile"),
+            ("api.anthropic.com", "GET", "/api/claude_cli/bootstrap"),
             ("platform.claude.com", "POST", "/v1/oauth/token"),
+            ("platform.claude.com", "GET", "/v1/oauth/hello"),
+            ("claude.ai", "GET", "/"),
             ("chatgpt.com", "POST", "/backend-api/codex/responses"),
             ("github.com", "POST", "/octocat/Hello-World.git/git-upload-pack"),
             ("registry.npmjs.org", "POST", "/-/npm/v1/security/advisories/bulk"),
@@ -375,6 +385,15 @@ class ShippedPolicyTests(unittest.TestCase):
             ("pypi.org", "POST", "/"),
             ("crates.io", "PUT", "/api/v1/crates/new"),
             ("chatgpt.com", "POST", "/other"),
+            # Anthropic hosts: writes only on the known paths
+            ("api.anthropic.com", "POST", "/v1/files"),
+            ("api.anthropic.com", "DELETE", "/v1/files/f1"),
+            ("api.anthropic.com", "PUT", "/v1/messages"),
+            ("api.anthropic.com", "POST", "/v1/messages/batches"),
+            ("api.anthropic.com", "POST", "/api/oauth/claude_cli/create_api_key"),
+            ("platform.claude.com", "POST", "/v1/organizations/invites"),
+            ("claude.ai", "POST", "/api/organizations/o/chat_conversations/c/share"),
+            ("sso.claude.com", "POST", "/"),
             ("storage.googleapis.com", "GET", "/bucket/x"),
             ("example.com", "GET", "/"),
             ("ghcr.io", "GET", "/"),

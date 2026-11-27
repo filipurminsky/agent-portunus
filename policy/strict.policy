@@ -14,11 +14,19 @@
 
 # ── Claude Code ──────────────────────────────────────────────────────────────────
 # Source: code.claude.com/docs/en/network-config
+# Reads are open; writes only on the paths Claude Code was seen using (`sandbox
+# policy-report` after a logged-in session). A new Claude Code version that needs another
+# write endpoint gets a 403 with the path; add it to policy/local.policy with `sandbox allow`.
+# Console (API-billing) login also needs: api.anthropic.com POST /api/oauth/claude_cli/create_api_key
 [anthropic]
-api.anthropic.com        *              # model API, WebFetch domain check, feature flags
-platform.claude.com      GET,POST       # OAuth token exchange / refresh / revoke
-claude.ai                GET,POST       # claude.ai account authentication
-sso.claude.com           GET,POST       # SSO sign-in flow
+api.anthropic.com        GET,HEAD       # bootstrap, profile, feature flags, WebFetch domain check
+api.anthropic.com        POST  /v1/messages  /v1/messages/count_tokens   # the model
+api.anthropic.com        POST  /api/event_logging/**  /api/eval/*         # telemetry, feature flags
+api.anthropic.com        POST  /v1/privacy-consents/check  /api/artifacts/mcp
+platform.claude.com      GET,HEAD
+platform.claude.com      POST  /v1/oauth/token  /v1/oauth/revoke         # login, refresh, logout
+claude.ai                GET,HEAD       # sign-in pages (authorization runs in your host browser)
+sso.claude.com           GET,HEAD       # SSO sign-in pages
 claude.com               GET,HEAD       # sign-in redirect page, pre-approved docs lookups
 code.claude.com          GET,HEAD       # docs lookups
 downloads.claude.ai      GET,HEAD       # version checks, plugin executables

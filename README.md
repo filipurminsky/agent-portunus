@@ -118,7 +118,7 @@ The policy is read-only (GET/HEAD) everywhere except where a write is unavoidabl
 
 | Group | Allows | Notably denied |
 |---|---|---|
-| anthropic | Claude API (any method), OAuth/SSO token endpoints, docs, downloads | `storage.googleapis.com` |
+| anthropic | reads on the Claude hosts; writes only on the paths Claude Code uses (`/v1/messages`, telemetry, feature flags, OAuth token/revoke), docs, downloads | other write endpoints (files, batches, sharing, account changes), `storage.googleapis.com` |
 | openai | `api.openai.com`, `auth.openai.com`, `chatgpt.com/backend-api/**` | rest of chatgpt.com |
 | github | browse, clone/fetch (`git-upload-pack`), LFS download, raw files, releases, `api.github.com` GET | push (`git-receive-pack`), API writes and GraphQL, gists, `uploads.github.com`, packages, ghcr.io |
 | npm | installs, `npm audit` | publish, unpublish, login |

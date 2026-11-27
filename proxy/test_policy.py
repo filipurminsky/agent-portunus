@@ -470,6 +470,50 @@ class PinTests(unittest.TestCase):
         self.assertEqual(len(s), 0)
         self.assertTrue(self.errors)
 
+    def test_lineage_only_unambiguous_refresh_or_exchange(self):
+        pinned = {REFRESH, MINE}
+        is_p = pinned.__contains__
+        T = "/v1/oauth/token"
+        def ok(body, path=T, host="platform.claude.com", hdr=(), method="POST"):
+            raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+            return N.lineage_ok(host, method, path, list(hdr), raw, is_p)
+        refresh = {"grant_type": "refresh_token", "refresh_token": REFRESH,
+                   "client_id": "9d1c250a-e61b-44d9", "scope": "user:inference"}
+        self.assertTrue(ok(refresh))
+        self.assertTrue(ok(("grant_type=refresh_token&refresh_token=" + REFRESH).encode()))
+        self.assertTrue(ok({"grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                            "subject_token": MINE, "subject_token_type": "id_token",
+                            "requested_token": "openai-api-key"}, host="auth.openai.com",
+                           path="/oauth/token"))
+        # the review's attack: pinned refresh token + attacker code (short or oddly named)
+        self.assertFalse(ok({**refresh, "grant_type": "authorization_code", "code": "abc"}))
+        self.assertFalse(ok({**refresh, "code": "abc"}))
+        self.assertFalse(ok({**refresh, "device_code": "x" * 40}))
+        self.assertFalse(ok({**refresh, "client_secret": "s"}))
+        # other grants never learn outside the window, even "authenticated" by a pinned value
+        self.assertFalse(ok({"grant_type": "authorization_code", "code": "c" * 40}))
+        self.assertFalse(ok({"grant_type": "refresh_token", "refresh_token": THEIRS}))
+        # ambiguity: duplicate grant / credential, credentials in the query, odd bodies
+        self.assertFalse(ok(('{"grant_type": "refresh_token", "grant_type": "authorization_code", '
+                             '"refresh_token": "%s"}' % REFRESH).encode()))
+        self.assertFalse(ok(('{"grant_type": "refresh_token", "refresh_token": "%s", '
+                             '"refresh_token": "%s"}' % (THEIRS, REFRESH)).encode()))
+        self.assertFalse(ok(refresh, path=T + "?code=abc"))
+        self.assertFalse(ok(refresh, path=T + "?grant_type=authorization_code"))
+        self.assertFalse(ok(b"[1]"))
+        self.assertFalse(ok(b"\xff"))
+        self.assertFalse(ok({"grant_type": ["refresh_token"], "refresh_token": REFRESH}))
+        # unpinned header credential, wrong method, not a token endpoint
+        self.assertFalse(ok(refresh, hdr=[THEIRS]))
+        self.assertFalse(ok(refresh, method="GET"))
+        self.assertFalse(ok(refresh, host="api.anthropic.com", path="/v1/messages"))
+        # header-authenticated endpoint: pinned Authorization only, no body credentials
+        ck = dict(host="api.anthropic.com", path="/api/oauth/claude_cli/create_api_key")
+        self.assertTrue(ok({"name": "cli"}, hdr=[MINE], **ck))
+        self.assertFalse(ok({"name": "cli"}, **ck))                    # no credential at all
+        self.assertFalse(ok({"name": "cli"}, hdr=[THEIRS], **ck))
+        self.assertFalse(ok({"refresh_token": THEIRS}, hdr=[MINE], **ck))
+
     def test_window(self):
         w = N.LoginWindow(os.path.join(self.d, "pin-window"))
         self.assertFalse(w.is_open())                      # missing

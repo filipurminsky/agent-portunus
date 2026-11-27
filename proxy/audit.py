@@ -7,7 +7,6 @@ Env:
                   truncated/streamed flags, no content), and query strings are dropped from
                   logged URLs (their key names go to "query_keys")
   AUDIT_MAX_BODY  bytes of each body to keep when AUDIT_BODIES=1 (default 65536)
-  AUDIT_REDACT    "1" to redact auth/cookie/token headers (default "1")
   AUDIT_ROTATE_MB rotate the log when it exceeds this size (default 100; 0 = never)
   AUDIT_KEEP      rotated files kept: AUDIT_LOG.1 (newest) .. .N (default 5)
   POLICY_DIR      directory with "mode", "strict.policy", optional "local.policy" (merged),
@@ -70,7 +69,6 @@ import redact  # noqa: E402
 LOG_PATH = os.environ.get("AUDIT_LOG", "/logs/http-audit.jsonl")
 MAX_BODY = int(os.environ.get("AUDIT_MAX_BODY", "65536"))
 BODIES = os.environ.get("AUDIT_BODIES", "0") == "1"
-REDACT = os.environ.get("AUDIT_REDACT", "1") == "1"
 ROTATE_BYTES = int(float(os.environ.get("AUDIT_ROTATE_MB", "100")) * 1024 * 1024)
 KEEP = max(1, int(os.environ.get("AUDIT_KEEP", "5")))
 POLICY_DIR = os.environ.get("POLICY_DIR", "/policy")
@@ -155,7 +153,7 @@ def _headers(h) -> dict:
     out: dict = {}
     for k, v in h.items(multi=True):
         kl = k.lower()
-        if REDACT and (kl in SENSITIVE or redact.is_sensitive(kl)):
+        if kl in SENSITIVE or redact.is_sensitive(kl):   # always: there is no off switch
             v = f"<redacted len={len(v)}>"
         elif kl in URL_HEADERS:
             v = redact.redact_url(v, keep_query=BODIES)[0]
@@ -365,9 +363,8 @@ def _pin_learn_request(flow: http.HTTPFlow, host: str) -> None:
             _pin(c, "window", flow, host)
         flow.metadata["pin_trust"] = "window"
         return
-    creds = hdr + (body or [])
-    # Lineage: every credential the server could authenticate this request with is pinned.
-    if body is not None and creds and all(PINS.has(c) for c in creds):
+    # Lineage: only an unambiguous refresh / token exchange made with a pinned credential.
+    if pinmod.lineage_ok(host, req.method, req.path, hdr, _decoded(req), PINS.has):
         flow.metadata["pin_trust"] = "lineage"
 
 

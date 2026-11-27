@@ -44,9 +44,13 @@ explicitly asked for it.
 9. **Credential pinning:** requests to Anthropic/OpenAI hosts (`pins.PINNED_DOMAINS`) may
    carry only credentials whose SHA-256 is pinned (strict: 403, log: `would-deny`), so the
    agent can't use someone else's account to carry data out. Pins are learned only (a) while
-   the host-written `policy/pin-window` is open, or (b) from a `TOKEN_ENDPOINTS` response
-   whose request carried only pinned credentials (headers *and* sensitive body/query fields,
-   duplicate keys included). Never learn from other responses (agent-controlled content).
+   the host-written `policy/pin-window` is open, or (b) from a `TOKEN_ENDPOINTS` response to an
+   unambiguous refresh / token exchange (`pins.lineage_ok`): exactly one `grant_type` from
+   `LINEAGE_GRANTS`, exactly one credential field (that grant's, pinned), no other
+   credential-like field of any length or name, nothing credential-like in the query, a
+   single JSON object or form body, every header credential pinned. Never "all values I can
+   see are pinned": the agent can read the user's pinned tokens and add its own next to them.
+   Never learn from other responses (agent-controlled content).
    Only hashes are stored, in `state/` (proxy-only mount, 0600); tokens never go to disk or
    the log. `state/` and `policy/` must never be mounted into the sandbox.
 10. **Model API guard** (`apiguard.py`): requests to provider hosts that make the provider

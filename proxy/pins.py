@@ -13,11 +13,15 @@ Pins are learned two ways:
   window   while the host-opened login window is open (`sandbox login`: policy/pin-window
            holds an expiry epoch), every credential sent to a pinned host, and every token a
            token endpoint returns, is pinned.
-  lineage  outside the window, tokens returned by a TOKEN_ENDPOINT are pinned only if every
-           credential the request carried (headers, plus sensitive body/query fields such as
-           refresh_token or subject_token) is already pinned. So refreshing your own token
-           yields pinned tokens; a code exchange or a refresh with somebody else's token does
-           not (the request still goes through, but the tokens it returns are refused later).
+  lineage  outside the window, tokens returned by a TOKEN_ENDPOINT are pinned only when the
+           request is unambiguously one of the grants in LINEAGE_GRANTS, authenticated by
+           a pinned credential (see lineage_ok): a refresh with your refresh token, or a token
+           exchange with your token as subject_token, or (header-authenticated endpoints)
+           pinned Authorization only. Any other grant, any extra credential field (whatever
+           its length or name: code, device_code, client_secret...), credentials in the query,
+           a duplicate field or an unparsable body: nothing is learned. The request still goes
+           through; the tokens it returns are simply refused later. Never "every value I can
+           see is pinned": the agent can read your pinned tokens and add its own next to them.
            Only token endpoints are learned from: other responses can carry content the agent
            chose (e.g. an uploaded file), which must never become a credential.
 
@@ -47,6 +51,18 @@ TOKEN_ENDPOINTS = frozenset({
     ("api.anthropic.com", "/api/oauth/claude_cli/create_api_key"),  # Console (API billing) login
     ("auth.openai.com", "/oauth/token"),             # Codex: code exchange, refresh, token exchange
 })
+# Token endpoints authenticated by the Authorization header (no grant in the body).
+HEADER_AUTH_TOKEN_ENDPOINTS = frozenset({
+    ("api.anthropic.com", "/api/oauth/claude_cli/create_api_key"),
+})
+# grant_type -> the one body field that authenticates it (and must be pinned).
+LINEAGE_GRANTS = {
+    "refresh_token": "refresh_token",
+    "urn:ietf:params:oauth:grant-type:token-exchange": "subject_token",
+}
+# Body keys allowed next to the grant's credential although redact.is_sensitive() matches
+# them, because they never carry a credential (Codex: requested_token=openai-api-key).
+LINEAGE_NONCREDENTIAL_KEYS = frozenset({"requested_token"})
 # Response keys holding credentials besides redact.is_sensitive() ones.
 EXTRA_TOKEN_KEYS = frozenset({"raw_key"})
 # Body/query values shorter than this are not credentials (e.g. requested_token=openai-api-key).
@@ -142,6 +158,68 @@ def request_credentials(query: str, body: bytes | None) -> list[str] | None:
             if redact.is_sensitive(k) and len(v) >= MIN_LEN:
                 out.append(v)
     return list(dict.fromkeys(out))
+
+
+def _norm_key(k: str) -> str:
+    return k.strip().lower().replace("-", "_")
+
+
+def _body_fields(body: bytes | None) -> list[tuple[str, object]] | None:
+    """Top-level fields of a JSON-object or form body, duplicates kept. None if the body is
+    neither (or not UTF-8): the server's reading of it can't be predicted."""
+    if not body:
+        return []
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    try:
+        obj = json.loads(text, object_pairs_hook=_pairs)
+    except ValueError:
+        obj = None
+    if isinstance(obj, _Pairs):
+        return [(_norm_key(str(k)), v) for k, v in obj]
+    if obj is not None:
+        return None                       # JSON, but not an object
+    try:
+        return [(_norm_key(k), v) for k, v in parse_qsl(text, keep_blank_values=True,
+                                                        strict_parsing=True)]
+    except ValueError:
+        return None
+
+
+def lineage_ok(host: str, method: str, path: str, header_creds: list[str], body: bytes | None,
+               is_pinned) -> bool:
+    """May the tokens this token-endpoint request returns be pinned without a login window?
+    Only for an unambiguous refresh / token exchange authenticated by a pinned credential."""
+    base, _, query = path.partition("?")
+    host = host.lower()
+    if method.upper() != "POST" or (host, base) not in TOKEN_ENDPOINTS:
+        return False
+    q = [_norm_key(k) for k, _ in parse_qsl(query, keep_blank_values=True)]
+    if any(k == "grant_type" or redact.is_sensitive(k) for k in q):
+        return False                      # credentials or grants in the URL: ambiguous
+    if not all(is_pinned(c) for c in header_creds):
+        return False
+    fields = _body_fields(body)
+    if fields is None:
+        return False
+    # Credential-like fields: redact's list plus any *_code (device_code, user_code, ...).
+    sensitive = [(k, v) for k, v in fields
+                 if (redact.is_sensitive(k) or k.endswith("_code"))
+                 and k not in LINEAGE_NONCREDENTIAL_KEYS]
+    if (host, base) in HEADER_AUTH_TOKEN_ENDPOINTS:
+        return bool(header_creds) and not sensitive and not any(k == "grant_type" for k, _ in fields)
+    grants = [v for k, v in fields if k == "grant_type"]
+    if len(grants) != 1 or not isinstance(grants[0], str):
+        return False
+    cred_key = LINEAGE_GRANTS.get(grants[0])
+    if cred_key is None:
+        return False                      # e.g. authorization_code, device_code: window only
+    if len(sensitive) != 1 or sensitive[0][0] != cred_key:
+        return False                      # exactly the grant's own credential, nothing else
+    cred = sensitive[0][1]
+    return isinstance(cred, str) and bool(cred) and is_pinned(cred)
 
 
 def token_values(body: bytes | None) -> list[str]:

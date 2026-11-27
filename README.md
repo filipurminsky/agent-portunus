@@ -191,10 +191,10 @@ sandbox pins clear       # forget all pins (restarts the proxy); then log in aga
 
 - **Window:** every credential sent to these hosts while it's open is pinned, plus the
   tokens the login returns. Don't leave it open while an agent works.
-- **Refresh:** outside the window, tokens from a token refresh are pinned only if every
-  credential in the refresh request was already pinned, so your own logins renew
-  themselves. A refresh or code exchange with someone else's token returns tokens that are
-  refused.
+- **Refresh:** outside the window, tokens are learned only from a plain refresh (or Codex's
+  token exchange) made with a pinned token and nothing else. So your own logins renew
+  themselves. A code exchange, a refresh with someone else's token, or a refresh request with
+  any extra credential field returns tokens that are refused.
 - **Stored:** only SHA-256 hashes, in `state/pins.json` (0600, mounted into the proxy only).
   Tokens are never written to disk or the log; log records show the first 12 hex digits of
   the hash. Pins unused for 60 days expire.

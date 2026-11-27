@@ -8,8 +8,9 @@ every mode:
 Without the addon mitmproxy would try 127.0.0.1:1 and answer with a plain connect
 error, so the check fails. Nothing leaves the container.
 
-Each run adds one "blocked" record to the audit log (host 127.0.0.1, port 1); the
-compose healthcheck interval is long for that reason.
+The addon recognises this probe (loopback peer inside the proxy container, this
+User-Agent, target 127.0.0.1:1) and refuses it like any other request, but doesn't log the
+refusal, so the audit log isn't filled with one record per check.
 """
 import socket
 import sys

@@ -16,7 +16,6 @@ services:
     environment:
       AUDIT_LOG: /logs/http-audit.jsonl
       AUDIT_MAX_BODY: "65536"
-      AUDIT_REDACT: "1"
       AUDIT_BODIES: "${AUDIT_BODIES:-0}"  # 0 = metadata only, 1 = bodies (tokens redacted)
       AUDIT_ROTATE_MB: "100"   # rotate http-audit.jsonl at this size ...
       AUDIT_KEEP: "5"          # ... keeping .1 to .5 (oldest dropped)
@@ -44,7 +43,7 @@ services:
     restart: unless-stopped
     healthcheck:
       # Healthy only if the addon refuses a request to 127.0.0.1 (proves enforcement, not
-      # just a listening socket). Each check logs one "blocked" line, hence 60s after start.
+      # just a listening socket). The probe's refusal isn't written to the audit log.
       test: ["CMD", "python3", "-I", "-B", "/addon/healthcheck.py"]
       start_period: 30s
       start_interval: 1s

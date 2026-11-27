@@ -18,7 +18,9 @@ os.mkdir(POL)
 os.mkdir(STATE)
 shutil.copy(os.environ.get("TEST_POLICY", "/policy/strict.policy"), os.path.join(POL, "strict.policy"))
 LOG = os.path.join(D, "audit.jsonl")
-os.environ.update(AUDIT_LOG=LOG, POLICY_DIR=POL, PIN_STATE_DIR=STATE, AUDIT_BODIES="0")
+# AUDIT_REDACT=0 must have no effect: header redaction has no off switch (test_y checks).
+os.environ.update(AUDIT_LOG=LOG, POLICY_DIR=POL, PIN_STATE_DIR=STATE, AUDIT_BODIES="0",
+                  AUDIT_REDACT="0")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mitmproxy import http  # noqa: E402
@@ -141,6 +143,21 @@ class PinFlowTests(unittest.TestCase):
              {"access_token": tok("spoof-2")})
         self.assertFalse(api(tok("spoof-2")))
 
+    def test_65_pinned_refresh_plus_attacker_code_not_learned(self):
+        # Code review finding: the agent can read your pinned refresh token and add its own
+        # (short) authorization code next to it.
+        r = tok("review-r")
+        window(True)
+        refresh({"grant_type": "authorization_code", "code": "f" * 40}, {"refresh_token": r})
+        window(False)
+        for body in ({"grant_type": "authorization_code", "code": "abc", "refresh_token": r},
+                     {"grant_type": "refresh_token", "refresh_token": r, "device_code": "x"}):
+            refresh(body, {"access_token": tok("review-attacker")})
+            self.assertFalse(api(tok("review-attacker")))
+        refresh({"grant_type": "refresh_token", "refresh_token": r},
+                {"access_token": tok("review-mine")})
+        self.assertTrue(api(tok("review-mine")), "the plain refresh still renews the login")
+
     def test_7_code_exchange_outside_window_not_learned(self):
         refresh({"grant_type": "authorization_code", "code": "e" * 40},
                 {"access_token": tok("code-access")})
@@ -185,7 +202,7 @@ class PinFlowTests(unittest.TestCase):
             logged = f.read()
         with open(os.path.join(STATE, "pins.json")) as f:
             pins = f.read()
-        for t in ("existing-login", "a1-", "r1-", "a2-", "attacker", "mine-r", "guard-"):
+        for t in ("existing-login", "a1-", "r1-", "a2-", "attacker", "mine-r", "guard-", "review-"):
             self.assertNotIn(t, logged)
             self.assertNotIn(t, pins)
         self.assertNotIn('"addon_error"', logged)

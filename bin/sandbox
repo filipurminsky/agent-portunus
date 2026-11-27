@@ -608,15 +608,15 @@ Egress policy (policy/strict.policy, shipped + policy/local.policy, yours, gitig
   policy-test METHOD URL   what strict mode would do with one request
   policy-report [N]        what was / would be blocked (optionally last N log lines)
   policy-selftest          run the policy engine and credential-pinning tests
+  denied [N]               hosts strict mode refused / would refuse, newest first
+  allow HOST [METHODS] [PATHS...]   add to policy/local.policy (default GET,HEAD, all
+                           paths); live
+  unallow HOST             remove a host's rules from policy/local.policy
 
 Credential pinning (Anthropic/OpenAI hosts accept only your own pinned logins):
   login [MIN|close]        open a login window (default 5 min): credentials used meanwhile
                            are pinned; log in / start claude or codex, then: login close
   pins [clear]             list pinned credential hashes; clear = remove all (restarts proxy)
-  denied [N]               hosts strict mode refused / would refuse, newest first
-  allow HOST [METHODS] [PATHS...]   add to policy/local.policy (default GET,HEAD, all
-                           paths); live
-  unallow HOST             remove a host's rules from policy/local.policy
 
 Environment:
   SANDBOX_DIR=DIR   workspace (default ~/sandbox); refused if it is or contains ~ or this

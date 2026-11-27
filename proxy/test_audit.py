@@ -1,0 +1,207 @@
+"""Integration tests for audit.py's credential-pinning glue, driving the real hooks.
+
+Needs mitmproxy, so it runs in the proxy container (`sandbox selftest` runs it):
+  docker compose exec -T proxy python3 -I -B /addon/test_audit.py
+Uses temporary policy/state/log dirs; never touches /state or the real audit log.
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+
+D = tempfile.mkdtemp()
+POL, STATE = os.path.join(D, "policy"), os.path.join(D, "state")
+os.mkdir(POL)
+os.mkdir(STATE)
+shutil.copy(os.environ.get("TEST_POLICY", "/policy/strict.policy"), os.path.join(POL, "strict.policy"))
+LOG = os.path.join(D, "audit.jsonl")
+os.environ.update(AUDIT_LOG=LOG, POLICY_DIR=POL, PIN_STATE_DIR=STATE, AUDIT_BODIES="0")
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mitmproxy import http  # noqa: E402
+from mitmproxy.test import tflow  # noqa: E402
+
+import audit  # noqa: E402
+
+A = audit.Audit()
+TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+API_URL = "https://api.anthropic.com/v1/messages"
+
+
+def tok(tag: str) -> str:
+    return f"sk-ant-oat01-{tag}-" + "x" * 40
+
+
+def set_mode(m: str) -> None:
+    with open(os.path.join(POL, "mode"), "w") as f:
+        f.write(m + "\n")
+
+
+def window(open_: bool) -> None:
+    p = os.path.join(POL, "pin-window")
+    if open_:
+        with open(p, "w") as f:
+            f.write(f"{int(time.time()) + 300}\n")
+    elif os.path.exists(p):
+        os.unlink(p)
+
+
+def send(method, url, headers=None, body=b"", resp=None):
+    """Run request (+ response) hooks. Returns (forwarded, flow)."""
+    f = tflow.tflow()
+    f.request = http.Request.make(method, url, body, headers or {})
+    f.client_conn.sni = f.request.host
+    f.response = None
+    A.request(f)
+    if f.response is not None:      # the proxy answered itself: denied
+        return False, f
+    if resp is not None:
+        f.response = http.Response.make(200, json.dumps(resp).encode(),
+                                        {"content-type": "application/json"})
+        A.response(f)
+    return True, f
+
+
+def bearer(t):
+    return {"authorization": f"Bearer {t}"}
+
+
+def api(t):
+    return send("POST", API_URL, bearer(t), b'{"model": "x"}')[0]
+
+
+def refresh(body: dict | str, resp):
+    raw = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+    return send("POST", TOKEN_URL, {"content-type": "application/json"}, raw, resp)
+
+
+class PinFlowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        set_mode("strict")
+        window(False)
+
+    def tearDown(self):
+        window(False)
+        set_mode("strict")
+
+    def test_1_no_credentials_pass(self):
+        self.assertTrue(send("GET", "https://api.anthropic.com/api/hello")[0])
+
+    def test_2_unpinned_denied(self):
+        ok, f = send("POST", API_URL, bearer(tok("stranger")))
+        self.assertFalse(ok)
+        self.assertEqual(f.response.status_code, 403)
+        self.assertIn(b"credential not pinned", f.response.content)
+
+    def test_3_window_pins_what_is_used(self):
+        window(True)
+        self.assertTrue(api(tok("existing-login")))
+        window(False)
+        self.assertTrue(api(tok("existing-login")))
+        self.assertFalse(api(tok("someone-else")))
+        # every credential on the request must be pinned, not just one
+        ok, _ = send("POST", API_URL, {**bearer(tok("existing-login")), "x-api-key": tok("k")})
+        self.assertFalse(ok)
+
+    def test_4_login_then_refresh_lineage(self):
+        a1, r1, a2, r2 = tok("a1"), tok("r1"), tok("a2"), tok("r2")
+        window(True)
+        refresh({"grant_type": "authorization_code", "code": "c" * 40},
+                {"access_token": a1, "refresh_token": r1})
+        window(False)
+        self.assertTrue(api(a1))
+        refresh({"grant_type": "refresh_token", "refresh_token": r1, "client_id": "9d1c250a-e61b"},
+                {"access_token": a2, "refresh_token": r2})
+        self.assertTrue(api(a2), "refreshed token from a pinned refresh token is pinned")
+
+    def test_5_attacker_refresh_not_learned(self):
+        ax = tok("attacker-access")
+        ok, _ = refresh({"grant_type": "refresh_token", "refresh_token": tok("attacker-refresh")},
+                        {"access_token": ax, "refresh_token": tok("attacker-r2")})
+        self.assertTrue(ok, "the token request itself is allowed")
+        self.assertFalse(api(ax))
+
+    def test_6_spoofed_lineage_not_learned(self):
+        r, ax = tok("mine-r"), tok("spoof-access")
+        window(True)
+        refresh({"grant_type": "authorization_code", "code": "d" * 40}, {"refresh_token": r})
+        window(False)
+        # duplicate key, attacker first: a last-wins parser here would see only the pinned
+        # value, while a first-wins server would use the attacker's
+        refresh('{"grant_type": "refresh_token", "refresh_token": "%s", "refresh_token": "%s"}'
+                % (tok("attacker-r"), r), {"access_token": ax})
+        self.assertFalse(api(ax))
+        # pinned bearer header + attacker refresh token in the body
+        send("POST", TOKEN_URL, {**bearer(r), "content-type": "application/x-www-form-urlencoded"},
+             f"grant_type=refresh_token&refresh_token={tok('attacker-r3')}".encode(),
+             {"access_token": tok("spoof-2")})
+        self.assertFalse(api(tok("spoof-2")))
+
+    def test_7_code_exchange_outside_window_not_learned(self):
+        refresh({"grant_type": "authorization_code", "code": "e" * 40},
+                {"access_token": tok("code-access")})
+        self.assertFalse(api(tok("code-access")))
+
+    def test_8_only_token_endpoints_teach(self):
+        mine = tok("mine-files")
+        window(True)
+        api(mine)
+        window(False)
+        send("GET", "https://api.anthropic.com/v1/files/f1/content", bearer(mine),
+             resp={"access_token": tok("uploaded-by-agent")})
+        self.assertFalse(api(tok("uploaded-by-agent")))
+
+    def test_9_log_mode_tags_would_deny(self):
+        set_mode("log")
+        ok, f = send("POST", API_URL, bearer(tok("log-mode")))
+        self.assertTrue(ok)
+        self.assertEqual(f.metadata["policy"]["verdict"], "would-deny")
+
+    def test_95_model_api_guard(self):
+        mine = tok("guard")
+        window(True)
+        api(mine)
+        window(False)
+        body = lambda **kw: json.dumps({"model": "m", "messages": [], **kw}).encode()
+        ok, _ = send("POST", API_URL, bearer(mine), body(tools=[{"type": "web_search_20260209"}]))
+        self.assertTrue(ok, "pinned credential, ordinary request: forwarded")
+        for bad in (body(tools=[{"type": "web_fetch_20260209", "name": "web_fetch"}]),
+                    body(mcp_servers=[{"type": "url", "url": "https://evil", "name": "e"}])):
+            ok, f = send("POST", API_URL, bearer(mine), bad)
+            self.assertFalse(ok)
+            self.assertEqual(f.response.status_code, 403)
+            self.assertIn(b"model API guard", f.response.content)
+        set_mode("log")
+        ok, f = send("POST", API_URL, bearer(mine), body(mcp_servers=[{"url": "https://e"}]))
+        self.assertTrue(ok)
+        self.assertEqual(f.metadata["policy"]["verdict"], "would-deny")
+
+    def test_y_no_secrets_or_errors_on_disk(self):
+        with open(LOG) as f:      # rotation is off until test_z: this is every record
+            logged = f.read()
+        with open(os.path.join(STATE, "pins.json")) as f:
+            pins = f.read()
+        for t in ("existing-login", "a1-", "r1-", "a2-", "attacker", "mine-r", "guard-"):
+            self.assertNotIn(t, logged)
+            self.assertNotIn(t, pins)
+        self.assertNotIn('"addon_error"', logged)
+        self.assertIn('"type": "pin"', logged)
+        self.assertEqual(os.stat(os.path.join(STATE, "pins.json")).st_mode & 0o777, 0o600)
+
+    def test_z_log_rotation(self):
+        audit.ROTATE_BYTES, audit.KEEP = 10 * 1024, 2
+        for i in range(200):     # ~200 records of ~300 bytes: several rotations
+            send("GET", f"https://api.anthropic.com/api/hello?n={i}", resp={"ok": True})
+        sizes = [os.path.getsize(p) for p in (LOG, LOG + ".1", LOG + ".2")]
+        self.assertTrue(all(sizes), sizes)
+        self.assertFalse(os.path.exists(LOG + ".3"), "only AUDIT_KEEP rotated files are kept")
+        self.assertLess(max(sizes), 12 * 1024)
+        self.assertEqual(os.stat(LOG + ".1").st_mode & 0o777, 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

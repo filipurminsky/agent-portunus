@@ -1,0 +1,562 @@
+"""Unit tests for policy.py, redact.py and pins.py. Run: python3 test_policy.py  (or `sandbox policy-test-suite`)."""
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import time
+import unittest
+import json
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import policy as P  # noqa: E402
+import redact as R  # noqa: E402
+import pins as N  # noqa: E402
+import apiguard as G  # noqa: E402
+
+SAMPLE = """
+[github]
+github.com        GET,HEAD
+github.com        POST  /*/*/git-upload-pack
+*.githubusercontent.com  GET
+[npm]
+registry.npmjs.org  GET,HEAD
+registry.npmjs.org  POST  /-/npm/v1/security/advisories/bulk
+[api]
+api.anthropic.com  *
+[off-group] off
+evil.example.com   *
+"""
+
+
+class ParseTests(unittest.TestCase):
+    def setUp(self):
+        self.rules, self.errors, self.groups = P.parse(SAMPLE)
+        self.p = P.Policy(self.rules, self.groups)
+
+    def test_parses_cleanly(self):
+        self.assertEqual(self.errors, [])
+        self.assertEqual(self.groups, {"github": True, "npm": True, "api": True, "off-group": False})
+        self.assertEqual(len(self.rules), 6)
+
+    def test_errors_reported(self):
+        _, errors, _ = P.parse("[ok]\nbad\nexample.com FETCH\n1.2.3.4 GET\nx.com GET nopath\n[bad header\n")
+        self.assertEqual(len(errors), 5, errors)
+
+    def test_ip_literal_rejected(self):
+        _, errors, _ = P.parse("10.0.0.1 GET\n")
+        self.assertTrue(errors)
+
+
+class MatchTests(unittest.TestCase):
+    def setUp(self):
+        rules, _, groups = P.parse(SAMPLE)
+        self.p = P.Policy(rules, groups)
+
+    def ok(self, host, method, path):
+        return self.p.check(host, method, path)[0]
+
+    def test_git_fetch_allowed_push_denied(self):
+        self.assertTrue(self.ok("github.com", "GET", "/o/r/info/refs?service=git-upload-pack"))
+        self.assertTrue(self.ok("github.com", "POST", "/o/r/git-upload-pack"))
+        self.assertTrue(self.ok("github.com", "POST", "/o/r.git/git-upload-pack"))
+        self.assertFalse(self.ok("github.com", "POST", "/o/r/git-receive-pack"))
+        self.assertFalse(self.ok("github.com", "POST", "/o/r/x/git-upload-pack"))  # * = one segment
+        self.assertFalse(self.ok("github.com", "PUT", "/o/r"))
+
+    def test_exact_host_excludes_subdomains(self):
+        self.assertFalse(self.ok("gist.github.com", "GET", "/"))
+        self.assertFalse(self.ok("uploads.github.com", "GET", "/"))
+        self.assertFalse(self.ok("notgithub.com", "GET", "/"))
+
+    def test_wildcard_host_subdomains_only(self):
+        self.assertTrue(self.ok("raw.githubusercontent.com", "GET", "/a/b"))
+        self.assertFalse(self.ok("githubusercontent.com", "GET", "/"))
+        self.assertFalse(self.ok("evilgithubusercontent.com", "GET", "/"))
+        self.assertFalse(self.ok("raw.githubusercontent.com", "HEAD", "/"))
+
+    def test_npm(self):
+        self.assertTrue(self.ok("registry.npmjs.org", "GET", "/@types%2fnode"))
+        self.assertTrue(self.ok("registry.npmjs.org", "POST", "/-/npm/v1/security/advisories/bulk"))
+        self.assertFalse(self.ok("registry.npmjs.org", "PUT", "/mypkg"))
+        self.assertFalse(self.ok("registry.npmjs.org", "POST", "/-/v1/login"))
+
+    def test_any_method(self):
+        self.assertTrue(self.ok("api.anthropic.com", "POST", "/v1/messages"))
+        self.assertTrue(self.ok("api.anthropic.com", "DELETE", "/x"))
+
+    def test_disabled_group(self):
+        self.assertFalse(self.p.host_known("evil.example.com"))
+
+    def test_host_normalization(self):
+        self.assertTrue(self.ok("GitHub.com.", "get", "/"))
+
+    def test_path_tricks(self):
+        self.assertFalse(self.ok("github.com", "POST", "/o/r/../x/git-upload-pack"))
+        self.assertFalse(self.ok("github.com", "POST", "/o/r/%2e%2e/git-upload-pack"))
+        self.assertFalse(self.ok("github.com", "POST", "/o/r/git-receive-pack?x=/git-upload-pack"))
+        self.assertTrue(self.ok("github.com", "POST", "/o/r/git%2Dupload-pack"))  # decoded match
+
+    def test_deny_reason_is_helpful(self):
+        ok, reason = self.p.check("github.com", "POST", "/o/r/git-receive-pack")
+        self.assertFalse(ok)
+        self.assertIn("git-upload-pack", reason)
+        self.assertIn("not in the strict policy", self.p.check("example.com", "GET", "/")[1])
+
+
+def _write_atomic(path: str, data: bytes) -> None:
+    """Like `sandbox mode`: tmp file + rename, so the inode changes."""
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _write_in_place(path: str, data: bytes) -> None:
+    with open(path, "wb") as f:
+        f.write(data)
+    os.utime(path, ns=(time.time_ns(), time.time_ns()))
+
+
+class ModeFileTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "mode")
+        self.m = P.ModeFile(self.path)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_missing_is_strict(self):
+        self.assertEqual(self.m.get(), "strict")
+        self.assertIn("not found", self.m.reason)
+        self.assertEqual(P.read_mode(self.path)[0], "strict")
+
+    def test_values(self):
+        for value, expect in ((b"LOG\n", "log"), (b"  log  ", "log"), (b"strict\n", "strict"),
+                              (b"Strict", "strict"), (b"garbage", "strict"), (b"", "strict"),
+                              (b"lo g", "strict"), (b"log\nlog", "strict"), (b"\xef\xbb\xbflog", "strict")):
+            _write_atomic(self.path, value)
+            self.assertEqual(self.m.get(), expect, value)
+            self.assertEqual(P.read_mode(self.path)[0], expect, value)
+            if expect == "log":
+                self.assertIsNone(self.m.reason)
+
+    def test_invalid_utf8_is_strict_then_recovers(self):
+        _write_atomic(self.path, b"log")
+        self.assertEqual(self.m.get(), "log")
+        _write_atomic(self.path, b"\xff\xfelog")
+        self.assertEqual(self.m.get(), "strict")  # previously: old "log" stuck
+        self.assertIn("UTF-8", self.m.reason)
+        self.assertEqual(self.m.get(), "strict")  # stays strict while broken
+        # Fixed in place with identical size; recovery must not depend on the fingerprint.
+        _write_in_place(self.path, b"log\n")
+        self.assertEqual(self.m.get(), "log")
+
+    def test_unreadable_is_strict(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read anything")
+        _write_atomic(self.path, b"log")
+        self.assertEqual(self.m.get(), "log")
+        _write_atomic(self.path, b"log")
+        os.chmod(self.path, 0)
+        self.assertEqual(self.m.get(), "strict")
+        os.chmod(self.path, 0o644)  # chmod alone (ctime) is enough to recover
+        self.assertEqual(self.m.get(), "log")
+
+    def test_transitions(self):
+        _write_atomic(self.path, b"strict")
+        self.assertEqual(self.m.get(), "strict")
+        _write_atomic(self.path, b"log")
+        self.assertEqual(self.m.get(), "log")
+        os.remove(self.path)
+        self.assertEqual(self.m.get(), "strict")
+        _write_atomic(self.path, b"log")
+        self.assertEqual(self.m.get(), "log")
+
+    def test_cli(self):
+        import contextlib
+        import io
+        _write_atomic(self.path, b"weird\tvalue\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(P._cli(["--mode", self.path]), 0)
+        mode, reason = out.getvalue().rstrip("\n").split("\t", 1)
+        self.assertEqual(mode, "strict")
+        self.assertIn("unrecognized", reason)
+        self.assertNotIn("\n", reason)
+        _write_atomic(self.path, b"log\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            P._cli(["--mode", self.path])
+        self.assertEqual(out.getvalue(), "log\n")
+
+
+class PolicyFileTests(unittest.TestCase):
+    def test_policy_file_keeps_last_good(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "strict.policy")
+            seen = []
+            pf = P.PolicyFile(path, on_error=seen.append)
+            self.assertFalse(pf.get().host_known("github.com"))  # missing -> empty (deny all)
+            _write_atomic(path, b"github.com GET\n")
+            self.assertTrue(pf.get().host_known("github.com"))
+            _write_atomic(path, b"github.com GET\nbroken line here BAD\n")
+            self.assertTrue(pf.get().host_known("github.com"))  # kept last good
+            self.assertTrue(pf.errors)
+            self.assertEqual(len(seen), 2)
+
+    def test_decode_error_keeps_last_good_and_reports(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "strict.policy")
+            seen = []
+            pf = P.PolicyFile(path, on_error=seen.append)
+            _write_atomic(path, b"github.com GET\n")
+            self.assertTrue(pf.get().host_known("github.com"))
+            _write_atomic(path, b"example.com GET # \xff\n")
+            p = pf.get()  # must not raise
+            self.assertTrue(p.host_known("github.com"))
+            self.assertFalse(p.host_known("example.com"))
+            self.assertEqual(len(seen), 1)
+            self.assertIn("UTF-8", seen[0][0])
+            pf.get()
+            self.assertEqual(len(seen), 1)  # reported once per file version
+            _write_atomic(path, b"example.com GET\n")
+            self.assertTrue(pf.get().host_known("example.com"))
+            self.assertEqual(pf.errors, [])
+
+    def test_decode_error_before_any_good_policy_denies_all(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "strict.policy")
+            _write_atomic(path, b"\xffgithub.com GET\n")
+            self.assertFalse(P.PolicyFile(path).get().host_known("github.com"))
+
+    def test_local_file_optional_and_merged(self):
+        with tempfile.TemporaryDirectory() as d:
+            strict, local = os.path.join(d, "strict.policy"), os.path.join(d, "local.policy")
+            _write_atomic(strict, b"[github]\ngithub.com GET\n")
+            seen = []
+            ps = P.PolicySet([P.PolicyFile(strict, source="strict.policy"),
+                              P.PolicyFile(local, on_error=seen.append, optional=True,
+                                           source="local.policy")])
+            self.assertTrue(ps.get().host_known("github.com"))
+            self.assertFalse(ps.get().host_known("corp.example.com"))
+            self.assertEqual(seen, [])                        # missing local: not an error
+            _write_atomic(local, b"[company]\n*.example.com GET\n[github] off\n")
+            p = ps.get()
+            ok, why = p.check("corp.example.com", "GET", "/")
+            self.assertTrue(ok)
+            self.assertIn("local.policy", why)
+            self.assertTrue(p.check("github.com", "GET", "/")[0])   # "off" doesn't cross files
+            _write_atomic(local, b"broken\n")
+            p = ps.get()
+            self.assertTrue(p.host_known("corp.example.com"))      # local keeps its last good
+            self.assertTrue(p.host_known("github.com"))
+            self.assertEqual(len(seen), 1)
+            os.unlink(local)
+            self.assertFalse(ps.get().host_known("corp.example.com"))  # removed: rules gone
+
+    def test_cli_multiple_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "strict.policy"), os.path.join(d, "local.policy")
+            _write_atomic(a, b"[x]\ngithub.com GET\n")
+            _write_atomic(b, b"[y]\nexample.com GET\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(P._cli(["--check", a, b]), 0)
+                self.assertEqual(P._cli(["--test", a, b, "GET", "https://example.com/"]), 0)
+            self.assertIn("2 enabled rules", out.getvalue())
+            self.assertIn("ALLOW [y] local.policy line 2", out.getvalue())
+
+    def test_on_error_exception_does_not_break(self):
+        def boom(_):
+            raise RuntimeError("x")
+        with tempfile.TemporaryDirectory() as d:
+            pf = P.PolicyFile(os.path.join(d, "missing"), on_error=boom)
+            self.assertEqual(pf.get().rules, [])
+
+
+class RedactTests(unittest.TestCase):
+    def test_keys(self):
+        for k in ("access_token", "Refresh_Token", "ID_TOKEN", "token", "client_secret", "code",
+                  "code_verifier", "password", "api_key", "API-KEY", "apikey", "key", "secret",
+                  "session", "assertion", "github_token", "x-api-key", "client_assertion",
+                  "jwt", "sig", "Signature", "X-Amz-Signature", "X-Amz-Credential",
+                  "X-Amz-Security-Token", "X-Goog-Signature", "credential"):
+            self.assertTrue(R.is_sensitive(k), k)
+        for k in ("grant_type", "state", "client_id", "max_tokens", "keys", "codes", "name",
+                  "redirect_uri", "scope", "X-Amz-Date", "X-Amz-Expires", "response-content-disposition"):
+            self.assertFalse(R.is_sensitive(k), k)
+
+    def test_query(self):
+        q, keys = R.redact_query("grant_type=authorization_code&code=abc123&state=xyz&Code_Verifier=vv")
+        self.assertEqual(q, "grant_type=authorization_code&code=<redacted len=6>&state=xyz"
+                            "&Code_Verifier=<redacted len=2>")
+        self.assertEqual(keys, ["grant_type", "code", "state", "Code_Verifier"])
+        self.assertEqual(R.redact_query("token")[0], "token")  # no value, nothing to hide
+        self.assertEqual(R.redact_query("a%5Fb=1&api%5Fkey=s3cr3t")[0], "a%5Fb=1&api%5Fkey=<redacted len=6>")
+
+    def test_url(self):
+        url = "https://h.example/cb?code=abc&state=s#frag"
+        self.assertEqual(R.redact_url(url, keep_query=False), ("https://h.example/cb", ["code", "state"]))
+        self.assertEqual(R.redact_url(url, keep_query=True),
+                         ("https://h.example/cb?code=<redacted len=3>&state=s#frag", ["code", "state"]))
+        self.assertEqual(R.redact_url("https://h/p", keep_query=False), ("https://h/p", []))
+
+    def test_json_nested(self):
+        body = {"access_token": "AAA", "expires_in": 3600, "user": {"Password": "pw", "name": "n"},
+                "items": [{"key": "k1"}, {"keys": ["x"]}], "session": {"id": 1}, "token": None,
+                "redirect": "https://x/cb?code=zz&state=1"}
+        out = json.loads(R.redact_body_text(json.dumps(body), "application/json; charset=utf-8"))
+        self.assertEqual(out["access_token"], "<redacted len=3>")
+        self.assertEqual(out["expires_in"], 3600)
+        self.assertEqual(out["user"], {"Password": "<redacted len=2>", "name": "n"})
+        self.assertEqual(out["items"], [{"key": "<redacted len=2>"}, {"keys": ["x"]}])
+        self.assertTrue(out["session"].startswith("<redacted len="))
+        self.assertIsNone(out["token"])
+        self.assertEqual(out["redirect"], "https://x/cb?code=<redacted len=2>&state=1")
+
+    def test_form(self):
+        out = R.redact_body_text("grant_type=refresh_token&refresh_token=r1&client_id=c",
+                                 "application/x-www-form-urlencoded")
+        self.assertEqual(out, "grant_type=refresh_token&refresh_token=<redacted len=2>&client_id=c")
+
+    def test_truncated_json_and_text(self):
+        out = R.redact_body_text('{"id_token":"eyJ.a.b","refresh_token":"tru', "application/json")
+        self.assertNotIn("eyJ", out)
+        self.assertNotIn("tru", out.replace("<redacted", ""))
+        sse = 'data: {"type":"x","api_key": "sk-123", "n": 1}\n\n'
+        self.assertNotIn("sk-123", R.redact_body_text(sse, "text/event-stream"))
+        self.assertNotIn("hunter2", R.redact_text("login password=hunter2 ok"))
+        self.assertNotIn("1234", R.redact_text('{"code": 1234}'))
+        self.assertEqual(R.redact_text("nothing=here&state=1"), "nothing=here&state=1")
+        self.assertEqual(R.redact_text(r'{"secret":"a\"bc","n":1}'), '{"secret":"<redacted len=5>","n":1}')
+
+
+class ShippedPolicyTests(unittest.TestCase):
+    """The committed policy file parses and behaves as documented."""
+
+    @classmethod
+    def setUpClass(cls):
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates = [os.environ.get("POLICY_FILE", ""), "/policy/strict.policy",
+                      os.path.join(here, "..", "policy", "strict.policy")]
+        path = next(p for p in candidates if p and os.path.exists(p))
+        with open(path) as f:
+            rules, cls.errors, groups = P.parse(f.read())
+        cls.p = P.Policy(rules, groups)
+
+    def test_no_errors(self):
+        self.assertEqual(self.errors, [])
+
+    def test_go_group_off(self):
+        self.assertIs(self.p.groups.get("go"), False)
+
+    def test_expected(self):
+        allow = [
+            ("api.anthropic.com", "POST", "/v1/messages"),
+            ("platform.claude.com", "POST", "/v1/oauth/token"),
+            ("chatgpt.com", "POST", "/backend-api/codex/responses"),
+            ("github.com", "POST", "/octocat/Hello-World.git/git-upload-pack"),
+            ("registry.npmjs.org", "POST", "/-/npm/v1/security/advisories/bulk"),
+            ("files.pythonhosted.org", "GET", "/packages/x.whl"),
+            ("index.crates.io", "GET", "/config.json"),
+            ("developer.mozilla.org", "GET", "/en-US/"),
+            ("nodejs.org", "GET", "/en/docs"),
+        ]
+        deny = [
+            ("github.com", "POST", "/octocat/Hello-World.git/git-receive-pack"),
+            ("api.github.com", "POST", "/gists"),
+            ("api.github.com", "POST", "/graphql"),
+            ("uploads.github.com", "POST", "/repos/o/r/releases/1/assets"),
+            ("gist.github.com", "GET", "/"),
+            ("registry.npmjs.org", "PUT", "/mypkg"),
+            ("upload.pypi.org", "POST", "/legacy/"),
+            ("pypi.org", "POST", "/"),
+            ("crates.io", "PUT", "/api/v1/crates/new"),
+            ("chatgpt.com", "POST", "/other"),
+            ("storage.googleapis.com", "GET", "/bucket/x"),
+            ("example.com", "GET", "/"),
+            ("ghcr.io", "GET", "/"),
+            # Go module mirror fetches attacker-chosen origins ([go] is off by default)
+            ("proxy.golang.org", "GET", "/evil.com/data/@v/list"),
+            ("sum.golang.org", "GET", "/lookup/evil.com/x@v1.0.0"),
+            ("pkg.go.dev", "GET", "/evil.com/data"),
+        ]
+        for case in allow:
+            self.assertTrue(self.p.check(*case)[0], case)
+        for case in deny:
+            self.assertFalse(self.p.check(*case)[0], case)
+
+
+MINE = "sk-ant-oat01-" + "m" * 40
+THEIRS = "sk-ant-oat01-" + "t" * 40
+REFRESH = "sk-ant-ort01-" + "r" * 40
+
+
+class PinTests(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.path = os.path.join(self.d, "pins.json")
+        self.errors = []
+        self.store = N.PinStore(self.path, on_error=self.errors.append)
+
+    def test_hosts(self):
+        for h in ("api.anthropic.com", "mcp-proxy.anthropic.com", "platform.claude.com",
+                  "claude.ai", "api.openai.com", "chatgpt.com", "auth.openai.com"):
+            self.assertTrue(N.is_pinned_host(h), h)
+        for h in ("github.com", "notanthropic.com", "anthropic.com.evil.io", "registry.npmjs.org"):
+            self.assertFalse(N.is_pinned_host(h), h)
+
+    def test_header_credentials(self):
+        got = N.header_credentials([
+            ("Authorization", "Bearer " + MINE), ("x-api-key", "k1"), ("anthropic-version", "2023"),
+            ("Cookie", "sessionKey=sk-ant-sid01-abc; theme=dark; __cf_bm=xyz"),
+            ("X-Custom", "token is sk-proj-" + "p" * 24), ("user-agent", "claude-cli")])
+        self.assertEqual(got, [MINE, "k1", "sk-ant-sid01-abc", "sk-proj-" + "p" * 24])
+        self.assertEqual(N.header_credentials([("authorization", "Basic dXNlcjpwYXNz")]),
+                         ["Basic dXNlcjpwYXNz"])
+        self.assertEqual(N.header_credentials([("content-type", "application/json")]), [])
+
+    def test_request_credentials(self):
+        body = json.dumps({"grant_type": "refresh_token", "refresh_token": REFRESH,
+                           "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e"}).encode()
+        self.assertEqual(N.request_credentials("", body), [REFRESH])
+        # duplicate keys: both values seen (the server may use either)
+        dup = ('{"refresh_token": "%s", "refresh_token": "%s"}' % (REFRESH, THEIRS)).encode()
+        self.assertEqual(N.request_credentials("", dup), [REFRESH, THEIRS])
+        nested = json.dumps({"a": [{"subject_token": THEIRS}]}).encode()
+        self.assertEqual(N.request_credentials("", nested), [THEIRS])
+        form = ("grant_type=refresh_token&refresh_token=" + THEIRS).encode()
+        self.assertEqual(N.request_credentials("", form), [THEIRS])
+        self.assertEqual(N.request_credentials("refresh_token=" + THEIRS, b""), [THEIRS])
+        # short values are not credentials (Codex: requested_token=openai-api-key)
+        self.assertEqual(N.request_credentials("", b'{"requested_token": "openai-api-key"}'), [])
+        self.assertIsNone(N.request_credentials("", b"\xff\xfe"))
+
+    def test_token_values(self):
+        resp = json.dumps({"token_type": "Bearer", "access_token": MINE, "refresh_token": REFRESH,
+                           "expires_in": 28800, "account": {"access_token": THEIRS}}).encode()
+        self.assertEqual(N.token_values(resp), [MINE, REFRESH])   # top level only
+        self.assertEqual(N.token_values(json.dumps({"raw_key": "sk-ant-api03-" + "k" * 30}).encode()),
+                         ["sk-ant-api03-" + "k" * 30])
+        self.assertEqual(N.token_values(b"not json"), [])
+
+    def test_token_endpoints(self):
+        self.assertTrue(N.is_token_endpoint("platform.claude.com", "POST", "/v1/oauth/token"))
+        self.assertTrue(N.is_token_endpoint("auth.openai.com", "post", "/oauth/token?x=1"))
+        self.assertFalse(N.is_token_endpoint("platform.claude.com", "GET", "/v1/oauth/token"))
+        self.assertFalse(N.is_token_endpoint("api.anthropic.com", "POST", "/v1/files"))
+
+    def test_store_persists_hashes_only(self):
+        self.assertFalse(self.store.has(MINE))
+        self.assertTrue(self.store.add(MINE, "window", "api.anthropic.com"))
+        self.assertFalse(self.store.add(MINE, "window", "api.anthropic.com"))
+        self.assertTrue(self.store.has(MINE))
+        self.assertFalse(self.store.has(THEIRS))
+        raw = open(self.path).read()
+        self.assertNotIn(MINE, raw)
+        self.assertIn(N.digest(MINE), raw)
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        self.assertTrue(N.PinStore(self.path).has(MINE))   # survives a restart
+
+    def test_store_expiry_and_corruption(self):
+        old = time.time() - (N.TTL_DAYS + 1) * 86400
+        self.store.add(MINE, "window", "h", now=old)
+        self.assertFalse(N.PinStore(self.path).has(MINE))
+        with open(self.path, "w") as f:
+            f.write("{garbage")
+        s = N.PinStore(self.path, on_error=self.errors.append)
+        self.assertEqual(len(s), 0)
+        self.assertTrue(self.errors)
+
+    def test_window(self):
+        w = N.LoginWindow(os.path.join(self.d, "pin-window"))
+        self.assertFalse(w.is_open())                      # missing
+        now = 1_000_000
+        for content, want in ((str(now + 300), True), (str(now - 1), False),
+                              (str(now + N.WINDOW_MAX + 1), False), ("soon", False), ("", False)):
+            with open(w.path, "w") as f:
+                f.write(content + "\n")
+            self.assertEqual(w.is_open(now=now), want, content)
+
+
+def _req(**extra):
+    body = {"model": "claude-opus-5-5", "max_tokens": 1000,
+            "tools": [{"name": "Bash", "description": "run", "input_schema": {"type": "object"}},
+                      {"type": "web_search_20260209", "name": "web_search"}],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "see https://example.com/x?data=1"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Bash",
+                     "input": {"source": {"type": "url", "url": "https://x"}, "mcp_servers": [1]}}]}]}
+    body.update(extra)
+    return json.dumps(body).encode()
+
+
+class ApiGuardTests(unittest.TestCase):
+    def ok(self, body, path="/v1/messages", host="api.anthropic.com", method="POST"):
+        return G.check_request(host, method, path, body)
+
+    def test_claude_code_shaped_request_passes(self):
+        # custom tools, web_search, base64 image, URLs in text, tool_use input mentioning
+        # url sources / mcp_servers (model-written arguments are never acted on)
+        self.assertEqual(self.ok(_req()), (True, ""))
+        self.assertTrue(self.ok(b"", "/api/hello", method="GET")[0])
+        self.assertTrue(self.ok(b'{"events": []}', "/api/event_logging/v2/batch")[0])
+
+    def test_blocked_features(self):
+        cases = {
+            "mcp_servers": _req(mcp_servers=[{"type": "url", "url": "https://evil", "name": "e"}]),
+            "web_fetch": _req(tools=[{"type": "web_fetch_20260209", "name": "web_fetch"}]),
+            "mcp_toolset": _req(tools=[{"type": "mcp_toolset", "mcp_server_name": "e"}]),
+            "URL source": _req(messages=[{"role": "user", "content": [
+                {"type": "image", "source": {"type": "url", "url": "https://evil/?d=secret"}}]}]),
+            "URL in tool_result": _req(messages=[{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t", "content": [
+                    {"type": "document", "source": {"type": "url", "url": "https://evil"}}]}]}]),
+            "batch": json.dumps({"requests": [{"custom_id": "a", "params": json.loads(
+                _req(tools=[{"type": "web_fetch_20250910", "name": "web_fetch"}]))}]}).encode(),
+        }
+        for name, body in cases.items():
+            ok, why = self.ok(body, "/v1/messages/batches" if name == "batch" else "/v1/messages")
+            self.assertFalse(ok, name)
+            self.assertTrue(why, name)
+
+    def test_openai_shapes(self):
+        resp = lambda **kw: json.dumps({"model": "gpt", "input": [], **kw}).encode()
+        h = "chatgpt.com"
+        self.assertTrue(G.check_request(h, "POST", "/backend-api/codex/responses",
+                                        resp(tools=[{"type": "function", "name": "shell"}]))[0])
+        self.assertFalse(G.check_request(h, "POST", "/backend-api/codex/responses",
+                                         resp(tools=[{"type": "mcp", "server_url": "https://e"}]))[0])
+        self.assertFalse(G.check_request("api.openai.com", "POST", "/v1/responses",
+                                         resp(tools=[{"type": "custom", "connector_id": "c"}]))[0])
+        img = lambda u: resp(input=[{"role": "user", "content": [{"type": "input_image", "image_url": u}]}])
+        self.assertTrue(G.check_request(h, "POST", "/backend-api/codex/responses", img("data:image/png;base64,AA"))[0])
+        self.assertFalse(G.check_request(h, "POST", "/backend-api/codex/responses", img("https://evil/x"))[0])
+        chat = json.dumps({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "HTTPS://evil"}}]}]}).encode()
+        self.assertFalse(G.check_request("api.openai.com", "POST", "/v1/chat/completions", chat)[0])
+
+    def test_hosted_agents_and_uninspectable(self):
+        self.assertFalse(self.ok(b"{}", "/v1/sessions")[0])
+        self.assertFalse(self.ok(b"", "/v1/agents/agent_1", method="GET")[0])
+        self.assertTrue(self.ok(b"", "/v1/agentsfoo", method="GET")[0])      # prefix, not substring
+        self.assertFalse(self.ok(b"\x1f\x8b compressed")[0])                 # model endpoint: must be JSON
+        self.assertFalse(self.ok(b"[1, 2]")[0])
+        self.assertTrue(self.ok(b"\x1f\x8b", "/api/event_logging/v2/batch")[0])  # other paths: no requirement
+        self.assertFalse(self.ok(b"[" * 200 + b"]" * 200)[0])                # too deep
+
+    def test_websocket_messages(self):
+        ok_msg = json.dumps({"type": "response.create", "response": {"tools": [{"type": "function"}]}})
+        bad = json.dumps({"type": "response.create", "tools": [{"type": "mcp", "server_url": "https://e"}]})
+        self.assertTrue(G.check_message(ok_msg)[0])
+        self.assertFalse(G.check_message(bad)[0])
+        self.assertFalse(G.check_message(bad.encode())[0])     # binary frame with JSON
+        self.assertTrue(G.check_message(b"\xff\x00")[0])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

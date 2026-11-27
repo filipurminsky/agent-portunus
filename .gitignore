@@ -1,0 +1,19 @@
+logs/
+ca/
+.managed.override.yml
+policy/mode
+policy/.mode.tmp
+policy/.strict.*
+bundles/
+state/
+policy/pin-window
+policy/.pin-window.tmp
+__pycache__/
+*.pyc
+.claude/settings.local.json
+policy/local.policy
+
+# Personal agent tooling (third-party skills), not part of the project
+.agents/
+.claude/
+skills-lock.json

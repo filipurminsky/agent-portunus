@@ -1,0 +1,5 @@
+# Only *.py are copied; keep caches and editor junk out of the build context.
+*
+!*.py
+!Dockerfile
+__pycache__

@@ -1,0 +1,115 @@
+name: agent-portunus
+
+services:
+  # Single egress point. Intercepts TLS and audit-logs every request.
+  proxy:
+    # mitmproxy 12.3.1 + proxy/*.py baked in read-only (proxy/Dockerfile). The addon is
+    # registered by proxy/launch.py, not `-s`, so it can't be live-reloaded or unloaded.
+    build:
+      context: ./proxy
+    image: agent-portunus-proxy:latest
+    command:
+      - --listen-host=0.0.0.0
+      - --listen-port=8080
+      - --set=block_global=false
+      - --set=save_stream_file=${FLOW_FILE:-}
+    environment:
+      AUDIT_LOG: /logs/http-audit.jsonl
+      AUDIT_MAX_BODY: "65536"
+      AUDIT_REDACT: "1"
+      AUDIT_BODIES: "${AUDIT_BODIES:-0}"  # 0 = metadata only, 1 = bodies (tokens redacted)
+      AUDIT_ROTATE_MB: "100"   # rotate http-audit.jsonl at this size ...
+      AUDIT_KEEP: "5"          # ... keeping .1 to .5 (oldest dropped)
+      POLICY_DIR: /policy   # mode (log|strict, switched live by `sandbox mode`) + strict.policy
+      PIN_STATE_DIR: /state # pins.json: hashes of pinned AI credentials (`sandbox login`)
+    volumes:
+      - ./ca:/home/mitmproxy/.mitmproxy
+      - ./policy:/policy:ro
+      - ./logs:/logs
+      - ./state:/state      # proxy only; never mount into the sandbox
+    networks: [internal, egress]
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]   # launch.py only: switch to the CA owner's uid, then gone
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    # Bodies are buffered whole (streaming would let a request go upstream before the policy
+    # sees it), so the memory cap is what bounds a huge upload/download: the proxy is killed
+    # and restarted, nothing is forwarded meanwhile.
+    mem_limit: 4g
+    cpus: 2
+    restart: unless-stopped
+    healthcheck:
+      # Healthy only if the addon refuses a request to 127.0.0.1 (proves enforcement, not
+      # just a listening socket). Each check logs one "blocked" line, hence 60s after start.
+      test: ["CMD", "python3", "-I", "-B", "/addon/healthcheck.py"]
+      start_period: 30s
+      start_interval: 1s
+      interval: 60s
+      timeout: 5s
+      retries: 3
+
+  sandbox:
+    build:
+      context: ./sandbox
+      args:
+        USER_UID: ${USER_UID:-1000}
+        USER_GID: ${USER_GID:-1000}
+        GIT_NAME: ${GIT_NAME:-Sandbox Agent}
+        GIT_EMAIL: ${GIT_EMAIL:-agent@sandbox.local}
+    image: agent-portunus:latest
+    hostname: sandbox
+    depends_on:
+      proxy:
+        condition: service_healthy
+    init: true
+    # Only on the internal network: the proxy is the sole way out.
+    networks: [internal]
+    environment:
+      HTTP_PROXY: http://proxy:8080
+      HTTPS_PROXY: http://proxy:8080
+      http_proxy: http://proxy:8080
+      https_proxy: http://proxy:8080
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
+      TERM: ${TERM:-xterm-256color}
+      COLORTERM: truecolor
+    volumes:
+      - ${SANDBOX_DIR:-${HOME}/sandbox}:/workspace
+      - ./ca/mitmproxy-ca-cert.pem:/run/mitm-ca.pem:ro
+      # Host dotfiles, read-only; copied into a writable home on start.
+      - ${HOME}/.config/nvim:/host-config/nvim:ro
+      - ${HOME}/.config/tmux:/host-config/tmux:ro
+      - ${HOME}/.config/lazygit:/host-config/lazygit:ro
+      # yazi: allowlisted entries only, added by bin/sandbox (.managed.override.yml)
+      - claude-home:/home/agent/.claude
+      - codex-home:/home/agent/.codex
+      - nvim-data:/home/agent/.local/share/nvim
+      - shell-history:/home/agent/.history
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]   # entrypoint only; dropped by gosu
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "test", "-f", "/run/sandbox-ready"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+    pids_limit: 4096
+    mem_limit: 8g
+    cpus: 4
+    restart: unless-stopped
+
+networks:
+  internal:
+    internal: true
+  egress: {}
+
+volumes:
+  claude-home:
+  codex-home:
+  nvim-data:
+  shell-history:

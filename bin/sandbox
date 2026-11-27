@@ -1,0 +1,676 @@
+#!/usr/bin/env bash
+# Agent sandbox control script.
+set -euo pipefail
+unset CDPATH GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
+ORIG_PWD="$(pwd -P)"
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+cd "$ROOT"
+
+# Same image and digest as proxy/Dockerfile (CA generation, mitmweb, policy checks).
+MITM_IMAGE=mitmproxy/mitmproxy:12.3.1@sha256:2711066c855659b5af8b1dbb84494ed3eff69b42ece439c60b4fe09a2db829d4
+export SANDBOX_DIR="${SANDBOX_DIR:-$HOME/sandbox}"
+USER_UID="$(id -u)"; USER_GID="$(id -g)"; export USER_UID USER_GID
+# --includes: the identity often lives in an included file (include.path ~/.gitconfig.local).
+export GIT_NAME="${GIT_NAME:-$(git config --global --includes user.name 2>/dev/null || echo 'Sandbox Agent')}"
+export GIT_EMAIL="${GIT_EMAIL:-$(git config --global --includes user.email 2>/dev/null || echo 'agent@sandbox.local')}"
+
+MANAGED_SETTINGS="/Library/Application Support/ClaudeCode/managed-settings.json"
+# yazi config entries mounted into the sandbox (read-only). An allowlist, not the whole dir:
+# vfs.toml names remote hosts / SSH keys, bookmark holds host paths, .claude/ is unrelated.
+YAZI_ENTRIES="yazi.toml keymap.toml theme.toml init.lua package.toml plugins flavors"
+LOCK=policy/.strict.lock        # mkdir lock for every write to policy/ (strict.policy, mode)
+BUNDLE_DIR="$ROOT/bundles"      # host-owned; `export` writes git bundles here
+
+die() { echo "$*" >&2; exit 1; }
+
+# Temp files / lock removed on every exit path. Newline-separated (paths may contain spaces).
+CLEANUP="" HAVE_LOCK="" RESTORE_MODE=""
+add_cleanup() { CLEANUP="$CLEANUP"$'\n'"$1"; }
+cleanup() {
+  local f IFS=$'\n'; set -f
+  for f in $CLEANUP; do [[ -n "$f" ]] && rm -rf "$f"; done
+  if [[ -n "$RESTORE_MODE" ]]; then   # `selftest --modes` interrupted: put the mode back
+    printf '%s\n' "$RESTORE_MODE" > policy/.mode.tmp && mv -f policy/.mode.tmp policy/mode \
+      && echo "egress mode restored: $RESTORE_MODE" >&2
+  fi
+  [[ -z "$HAVE_LOCK" ]] || rm -rf "$LOCK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# True if $1 and $2 are the same path or one contains the other.
+overlaps() { [[ "$1" == "$2" || "$1" == "$2"/* || "$2" == "$1"/* ]]; }
+
+# Canonical absolute path of $1, which need not exist yet: the nearest existing ancestor is
+# resolved with `pwd -P` (symlinks followed), the rest appended.
+canon_path() {
+  local p="$1" rest="" out
+  [[ "$p" == /* ]] || p="$ROOT/$p"
+  while [[ "$p" == */ && "$p" != / ]]; do p="${p%/}"; done
+  while [[ ! -d "$p" ]]; do
+    case "${p##*/}" in .|..) return 1 ;; esac
+    rest="/${p##*/}$rest"; p="${p%/*}"; [[ -n "$p" ]] || p=/
+  done
+  p=$(cd "$p" && pwd -P) || return 1
+  [[ "$p" != / ]] || p=""
+  out="$p$rest"; printf '%s\n' "${out:-/}"
+}
+
+# SANDBOX_DIR is mounted read-write into the agent's container, so it must not be (or contain,
+# or sit inside) anything the agent must not touch.
+check_sandbox_path() {
+  local c="$1" h x p
+  h=$(cd "$HOME" && pwd -P)
+  [[ "$c" != / ]] || die "SANDBOX_DIR must not be /."
+  if [[ "$c" == "$h" || "$h" == "$c"/* ]]; then die "SANDBOX_DIR=$c is your home directory or contains it."; fi
+  ! overlaps "$c" "$ROOT" || die "SANDBOX_DIR=$c overlaps this checkout ($ROOT: CA key, policy, wrapper)."
+  for x in .ssh .aws .config .gnupg .claude .codex .docker .kube Library; do
+    for p in "$h/$x" "$(cd "$h/$x" 2>/dev/null && pwd -P || true)"; do
+      [[ -z "$p" ]] || ! overlaps "$c" "$p" || die "SANDBOX_DIR=$c overlaps $p."
+    done
+  done
+}
+
+SANDBOX_DIR_OK=""
+validate_sandbox_dir() {
+  [[ -z "$SANDBOX_DIR_OK" ]] || return 0
+  local c
+  [[ "$SANDBOX_DIR" != *[:,$'\n']* ]] || die "SANDBOX_DIR must not contain ':', ',' or newlines."
+  c=$(canon_path "$SANDBOX_DIR") || die "Can't resolve SANDBOX_DIR=$SANDBOX_DIR."
+  check_sandbox_path "$c"
+  mkdir -p "$c"
+  c=$(cd "$c" && pwd -P) || die "Can't resolve SANDBOX_DIR=$c."
+  check_sandbox_path "$c"
+  export SANDBOX_DIR="$c"; SANDBOX_DIR_OK=1
+}
+
+compose() {
+  validate_sandbox_dir
+  local files=(-f docker-compose.yml) vols="" e
+  # Forward company-managed Claude Code policy into the sandbox if IT installed one.
+  if [[ -f "$MANAGED_SETTINGS" ]]; then
+    vols="$vols"$'\n'"      - \"$MANAGED_SETTINGS:/etc/claude-code/managed-settings.json:ro\""
+  fi
+  # Only entries that exist: a missing bind source would be created on the host as a dir.
+  for e in $YAZI_ENTRIES; do
+    [[ -e "$HOME/.config/yazi/$e" ]] || continue
+    vols="$vols"$'\n'"      - \"$HOME/.config/yazi/$e:/host-config/yazi/$e:ro\""
+  done
+  if [[ -n "$vols" ]]; then
+    printf 'services:\n  sandbox:\n    volumes:%s\n' "$vols" > .managed.override.yml
+    files+=(-f .managed.override.yml)
+  else
+    rm -f .managed.override.yml
+  fi
+  docker compose "${files[@]}" "$@"
+}
+
+# Logs hold full request metadata (and bodies with AUDIT_BODIES=1); ca/ holds the CA private
+# key. Owner-only, except the public cert that is mounted into the sandbox.
+harden_perms() {
+  local f
+  chmod 700 logs ca state || echo "warning: could not chmod 700 logs ca state" >&2
+  for f in logs/*.jsonl logs/*.mitm ca/*.pem ca/*.p12 state/*.json; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    if [[ "$f" == ca/mitmproxy-ca-cert.pem ]]; then chmod 644 "$f"; else chmod 600 "$f"; fi \
+      || echo "warning: could not chmod $f" >&2
+  done
+}
+
+init() {
+  validate_sandbox_dir
+  mkdir -p logs ca state "$HOME/.config/nvim" "$HOME/.config/tmux" "$HOME/.config/lazygit"
+  if [[ ! -s ca/mitmproxy-ca-cert.pem ]]; then
+    echo "Generating proxy CA in $ROOT/ca ..."
+    # As the host user: on Linux a root-owned key would be unreadable to the proxy, which runs
+    # as the owner of ca/ (Docker Desktop hides ownership, Linux doesn't).
+    docker run --rm -v "$ROOT/ca:/ca" --user "$USER_UID:$USER_GID" -e HOME=/tmp \
+      --entrypoint python3 "$MITM_IMAGE" -c \
+      "from mitmproxy.certs import CertStore; CertStore.from_store('/ca', 'mitmproxy', 2048)"
+  fi
+  harden_perms
+  if [[ ! -f policy/mode ]]; then lock_policy; [[ -f policy/mode ]] || write_mode strict; unlock_policy; fi
+}
+
+running() { [[ -n "$(compose ps -q --status running sandbox 2>/dev/null)" ]]; }
+
+# Host python3, unless it is macOS's "install the command line tools" stub.
+host_python() {
+  local p; p=$(command -v python3 2>/dev/null) || return 1
+  if [[ "$p" == /usr/bin/python3 && "$(uname -s)" == Darwin ]]; then
+    xcode-select -p >/dev/null 2>&1 || return 1
+  fi
+  "$p" -I "$@"
+}
+
+# The proxy's own parser (policy.py --mode) decides; prints "log" or "strict [(reason)]".
+current_mode() {
+  local out
+  out=$(host_python "$ROOT/proxy/policy.py" --mode "$ROOT/policy/mode" 2>/dev/null) \
+    || out=$(policy_py --mode /policy/mode 2>/dev/null) || out=""
+  out="${out%%$'\n'*}"
+  case "$out" in
+    log|strict) echo "$out" ;;
+    log$'\t'*|strict$'\t'*) echo "${out%%$'\t'*} (${out#*$'\t'})" ;;
+    *) echo "strict (could not read mode)" ;;
+  esac
+}
+
+# Exclusive lock around read -> build candidate -> validate -> mv, so concurrent edits can't
+# resurrect a removed rule. mkdir is atomic everywhere (flock isn't on macOS).
+lock_policy() {
+  local i=0 pid
+  until mkdir "$LOCK" 2>/dev/null; do
+    pid=$(cat "$LOCK/pid" 2>/dev/null || true)
+    if [[ "$pid" =~ ^[0-9]+$ ]] && ! ps -p "$pid" >/dev/null 2>&1; then
+      echo "Removing stale lock $LOCK (pid $pid is gone)." >&2
+      rm -rf "$LOCK"; continue
+    fi
+    i=$((i + 1))
+    [[ $i -le 50 ]] || die "policy/ is locked by another sandbox command (pid ${pid:-?}). If none is running: rm -r '$ROOT/$LOCK'"
+    sleep 0.2
+  done
+  HAVE_LOCK=1
+  echo $$ > "$LOCK/pid"
+}
+unlock_policy() { rm -rf "$LOCK"; HAVE_LOCK=""; }
+
+# Atomic (tmp + mv in policy/: the proxy watches by inode/mtime/size). Caller holds the lock.
+write_mode() {
+  add_cleanup policy/.mode.tmp
+  printf '%s\n' "$1" > policy/.mode.tmp
+  mv -f policy/.mode.tmp policy/mode
+}
+
+set_mode() {
+  local new="$1" prev
+  lock_policy
+  prev=$(current_mode)
+  if [[ "$new" == strict ]] && ! policy_check_all; then
+    die "Policy has errors; staying in '$prev' mode."
+  fi
+  write_mode "$new"
+  echo "egress mode: $new (applies to every new request immediately; no restart needed)"
+  if [[ "$new" == strict && "${prev%% *}" != strict ]]; then
+    echo "Open WebSocket/TCP connections that strict mode doesn't allow are being cut by the proxy."
+  fi
+}
+
+# Login window for credential pinning (proxy/pins.py): policy/pin-window holds the epoch
+# second it closes. Only the host can write it (policy/ is read-only in the proxy, absent
+# from the sandbox).
+login_window() {
+  local arg="${1:-5}" end now
+  case "$arg" in
+    close)
+      lock_policy; rm -f policy/pin-window; unlock_policy
+      echo "Login window closed. Pinned credentials: $(pin_count)"; return ;;
+    *[!0-9]*|"") die "usage: sandbox login [MINUTES (1-30, default 5)|close]" ;;
+  esac
+  [[ "$arg" -ge 1 && "$arg" -le 30 ]] || die "MINUTES must be 1-30."
+  now=$(date +%s); end=$((now + arg * 60))
+  lock_policy
+  add_cleanup policy/.pin-window.tmp
+  printf '%s\n' "$end" > policy/.pin-window.tmp
+  mv -f policy/.pin-window.tmp policy/pin-window
+  unlock_policy
+  echo "Login window open for $arg min (until $(date -r "$end" +%H:%M:%S 2>/dev/null || date -d "@$end" +%H:%M:%S))."
+  echo "Every credential sent to Anthropic/OpenAI hosts until then is pinned (trusted). Now, in"
+  echo "the sandbox, log in or just start claude / codex once. Then close it right away:"
+  echo "  sandbox login close"
+  echo "Don't leave it open while an agent works: it could pin someone else's credential too."
+}
+
+pin_count() {
+  [[ -s state/pins.json ]] || { echo 0; return; }
+  jq -r '.pins | length' state/pins.json 2>/dev/null || echo "? (unreadable state/pins.json)"
+}
+
+window_state() {
+  local end now; now=$(date +%s)
+  end=$(cat policy/pin-window 2>/dev/null || true)
+  if [[ "$end" =~ ^[0-9]+$ && "$end" -gt "$now" && "$end" -le $((now + 3600)) ]]; then
+    echo "OPEN for $(( (end - now + 59) / 60 )) more min (sandbox login close)"
+  else echo closed; fi
+}
+
+pins_cmd() {
+  case "${1:-}" in
+    "")
+      echo "Login window: $(window_state)"
+      if [[ ! -s state/pins.json ]]; then echo "No pinned credentials (sandbox login)."; return; fi
+      { printf 'SHA256\tHOW\tHOST\tFIRST\tLAST USED\n'
+        jq -r '.pins | to_entries | sort_by(.value.first)[]
+               | [.key[0:12], .value.how, .value.host,
+                  (.value.first | todate), (.value.last | todate)] | @tsv' state/pins.json
+      } | column -t -s $'\t' ;;
+    clear)
+      # The proxy holds pins in memory: stop it, remove the file, start it again.
+      compose stop proxy >/dev/null
+      rm -f state/pins.json
+      compose up -d --wait proxy
+      echo "All pins removed. Authenticated AI requests are refused until: sandbox login" ;;
+    *) die "usage: sandbox pins [clear]" ;;
+  esac
+}
+
+# Run proxy/policy.py with the same Python the proxy uses.
+policy_py() {
+  if [[ -n "$(compose ps -q --status running proxy 2>/dev/null)" ]]; then
+    compose exec -T proxy python3 /addon/policy.py "$@"
+  else
+    docker run --rm -v "$ROOT/proxy:/addon:ro" -v "$ROOT/policy:/policy:ro" \
+      --entrypoint python3 "$MITM_IMAGE" /addon/policy.py "$@"
+  fi
+}
+
+policy_report() {
+  local src=(cat logs/http-audit.jsonl)
+  [[ -n "${1:-}" ]] && src=(tail -n "$1" logs/http-audit.jsonl)
+  # One line per (verdict, method, host, reason) with a count and one example path.
+  local out
+  out=$("${src[@]}" | jq -rs '
+    [ .[] | select(((.host // "") as $h | ($h | sub(":[0-9]+$"; "")) == "127.0.0.1" and ((.port // "" | tostring) == "1" or ($h | endswith(":1")))) | not)
+      | select(.type == "blocked" or ((.policy.verdict? // "") | test("deny")))
+      | { v: (if .type == "blocked" then "blocked" else .policy.verdict end),
+          m: (.method // (if .type == "tcp" then "TCP" elif .type == "websocket" then "WS" else "CONNECT" end)),
+          h: (.host // "?"),
+          p: ((.url // "") | sub("\\?.*$"; "") | sub("^[a-z]+://[^/]+"; "") | .[0:70]),
+          r: ((.policy.reason // .reason // "")
+              | sub(" \\(allowed:.*"; "") | sub("^[A-Z]+ /[^ ]* not allowed"; "method/path not allowed")) } ]
+    | group_by([.v, .m, .h, .r])
+    | map({n: length} + .[0]) | sort_by(-.n)[]
+    | [(.n | tostring), .v, .m, .h, .r, ("e.g. " + .p)] | @tsv')
+  if [[ -z "$out" ]]; then echo "Nothing blocked or would-be-blocked."; return; fi
+  { printf 'COUNT\tVERDICT\tMETHOD\tHOST\tREASON\tEXAMPLE\n'; echo "$out"; } | column -t -s $'\t'
+}
+
+# Hosts strict mode refused (or would refuse, in log mode), newest first. Destinations that
+# were refused for being private / unresolvable are left out: `allow` can't fix those.
+denied() {
+  local n="${1:-5000}"
+  touch logs/http-audit.jsonl
+  local out
+  out=$(tail -n "$n" logs/http-audit.jsonl | jq -rs '
+    ([ .[] | select(.type == "blocked" and ((.reason // "") | test("non-public|dns failure"))) | .host ] | unique) as $unfixable
+    | [ .[] | select(((.host // "") as $h | ($h | sub(":[0-9]+$"; "")) == "127.0.0.1" and ((.port // "" | tostring) == "1" or ($h | endswith(":1")))) | not)
+      | select(
+        (.type == "blocked" and ((.reason // "") | test("not in the strict policy|not allowed")))
+        or ((.policy.verdict? // "") | test("deny")))
+      | { h: (.host // "?" | sub(":[0-9]+$"; "")), ts: .ts,
+          what: (if .type == "blocked" then "connect"
+                 elif .type == "tcp" then "TCP port \(.port // "?")"
+                 elif .type == "websocket" then "WS " + ((.url // "") | sub("\\?.*$"; "") | sub("^[a-z]+://[^/]+"; "") | .[0:60])
+                 else (.method // "TCP") + " " + ((.url // "") | sub("\\?.*$"; "") | sub("^[a-z]+://[^/]+"; "") | .[0:60]) end),
+          v: (if .type == "blocked" then "deny" else .policy.verdict end) } ]
+    | map(select(.h as $h | $unfixable | index($h) | not))
+    | group_by(.h) | map({h: .[0].h, n: length, last: (max_by(.ts)), v: ([.[].v] | unique | join(","))})
+    | sort_by(.last.ts) | reverse[]
+    | [.last.ts, (.n|tostring), .v, .h, .last.what] | @tsv')
+  if [[ -z "$out" ]]; then echo "Nothing denied in the last $n log lines."; return; fi
+  { printf 'LAST SEEN\tCOUNT\tVERDICT\tHOST\tLAST REQUEST\n'; echo "$out"; } | column -t -s $'\t'
+  echo; echo "Allow one (read-only):  sandbox allow HOST"
+}
+
+# Validate a candidate file in policy/ (the proxy sees it as /policy/NAME).
+policy_validate() {
+  local out
+  if ! out=$(policy_py --check "/policy/${1#policy/}" 2>&1); then
+    echo "$out" | grep -v ' rules$' >&2; return 1
+  fi
+}
+
+# Policy files as the proxy sees them: the shipped strict.policy, plus local.policy (your own
+# hosts, gitignored) when it exists. The proxy merges both live.
+LOCAL_POLICY=policy/local.policy
+policy_files() {
+  echo /policy/strict.policy
+  [[ ! -f "$LOCAL_POLICY" ]] || echo "/policy/${LOCAL_POLICY#policy/}"
+}
+# policy_py FLAG FILES... REST...: the policy files as separate arguments.
+policy_py_files() {
+  local flag="$1" f files=(); shift
+  while IFS= read -r f; do files+=("$f"); done < <(policy_files)
+  policy_py "$flag" "${files[@]}" "$@"
+}
+policy_check_all() {
+  local f
+  while IFS= read -r f; do policy_validate "policy/${f#/policy/}" || return 1; done < <(policy_files)
+}
+
+# New candidate for local.policy (created with a header if missing). Sets TMP. Caller holds
+# the lock.
+policy_tmp() {
+  TMP=$(mktemp policy/.strict.new.XXXXXX); add_cleanup "$TMP"
+  if [[ -f "$LOCAL_POLICY" ]]; then
+    cp -p "$LOCAL_POLICY" "$TMP"
+  else
+    chmod 600 "$TMP"
+    printf '%s\n' \
+      "# Your additions to policy/strict.policy: gitignored, never committed, merged live." \
+      "# Same format. \`sandbox allow HOST\` / \`sandbox unallow HOST\` edit this file." \
+      "" "[local]" > "$TMP"
+  fi
+}
+
+# Validate the candidate, then install it atomically. Caller holds the lock.
+policy_install() {
+  policy_validate "$1" || { echo "Policy unchanged." >&2; return 1; }
+  mv -f "$1" "$LOCAL_POLICY"
+}
+
+in_local() { [[ -f "$LOCAL_POLICY" ]] && awk -v h="$1" '$1==h {f=1} END{exit !f}' "$LOCAL_POLICY"; }
+
+allow_host() {
+  local host methods paths
+  host=$(printf '%s' "${1:?usage: sandbox allow HOST [METHODS] [PATH_GLOB...]}" | tr '[:upper:]' '[:lower:]')
+  host=${host#https://}; host=${host%%/*}
+  methods="${2:-GET,HEAD}"; shift; shift || true; paths="$*"
+  if [[ ! "$host" =~ ^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
+    echo "Not a hostname: $host" >&2; return 1
+  fi
+  [[ "$methods$paths" != *[$'\n'$'\r'#]* ]] || { echo "Methods/paths must not contain newlines or '#'." >&2; return 1; }
+  lock_policy
+  if in_local "$host"; then
+    echo "$host is already in $LOCAL_POLICY:"; awk -v h="$host" '$1==h' "$LOCAL_POLICY"
+    return 0
+  fi
+  [[ "$methods" == "*" ]] && echo "Warning: '*' lets the agent send data to $host (POST/PUT...)." >&2
+  policy_tmp
+  { [[ -z "$(tail -c 1 "$TMP")" ]] || echo
+    # Keep `allow` entries in [local], whatever group was written last by hand.
+    [[ "$(grep -E '^\[[A-Za-z0-9_.-]+\]' "$TMP" | tail -1 | awk '{print $1}')" == "[local]" ]] \
+      || printf '\n[local]\n'
+    printf '%-24s %-9s %s # added %s\n' "$host" "$methods" "$paths" "$(date +%F)"; } >> "$TMP"
+  policy_install "$TMP" || return 1
+  echo "Allowed: $host $methods ${paths:-/**}  (in $LOCAL_POLICY, live now in strict mode)"
+}
+
+unallow_host() {
+  local host; host=$(printf '%s' "${1:?usage: sandbox unallow HOST}" | tr '[:upper:]' '[:lower:]')
+  lock_policy
+  if ! in_local "$host"; then
+    echo "$host is not in $LOCAL_POLICY (strict.policy is edited by hand)." >&2; return 1
+  fi
+  policy_tmp
+  awk -v h="$host" '$1!=h' "$LOCAL_POLICY" > "$TMP"
+  policy_install "$TMP" && echo "Removed $host from $LOCAL_POLICY."
+}
+
+# Strip control characters (terminal escapes) from agent-controlled text before printing it.
+sanitize() { LC_ALL=C tr -d '\000-\010\013-\037\177'; }
+
+# Resolve a repo argument to a directory inside SANDBOX_DIR; prints its path relative to it.
+# Relative paths are taken from the current directory if that is inside SANDBOX_DIR, else
+# from SANDBOX_DIR.
+sandbox_rel() {
+  local p="$1" c
+  if [[ "$p" != /* ]]; then
+    if [[ "$ORIG_PWD" == "$SANDBOX_DIR" || "$ORIG_PWD" == "$SANDBOX_DIR"/* ]]; then p="$ORIG_PWD/$p"; else p="$SANDBOX_DIR/$p"; fi
+  fi
+  c=$(cd "$p" 2>/dev/null && pwd -P) || die "Not a directory: $p"
+  case "$c" in
+    "$SANDBOX_DIR") echo . ;;
+    "$SANDBOX_DIR"/*) echo "${c#"$SANDBOX_DIR"/}" ;;
+    *) die "$c is not inside $SANDBOX_DIR." ;;
+  esac
+}
+
+# Advisory scan of a sandbox repo for config/hooks that would run code if host git touched
+# it. Host git is never run inside the repo: git dir and config files are located by hand and
+# only read with `git config --file`.
+check_repo() {
+  local rel dir dg gd common t f out names n bad=0
+  rel=$(sandbox_rel "${1:?usage: sandbox check REPO}"); dir="$SANDBOX_DIR/$rel"
+  dg="$dir/.git"
+  if [[ -L "$dg" ]]; then
+    echo "!! .git is a symlink -> $(readlink "$dg" | sanitize)"; bad=1
+  fi
+  if [[ -d "$dg" ]]; then
+    gd="$dg"
+  elif [[ -f "$dg" ]]; then
+    t=$(sed -n '1s/^gitdir: //p' "$dg")
+    [[ -n "$t" ]] || { echo "!! .git is a file without a 'gitdir:' line"; return 1; }
+    case "$t" in
+      /workspace) t="$SANDBOX_DIR" ;;
+      /workspace/*) t="$SANDBOX_DIR/${t#/workspace/}" ;;   # path as the container sees it
+      /*) ;;
+      *) t="$dir/$t" ;;
+    esac
+    echo "note: .git is a file pointing to $(printf '%s' "$t" | sanitize) (worktree or submodule)"
+    gd="$t"
+  else
+    echo "!! $rel is not a git repo top level (no .git)"; return 1
+  fi
+  gd=$(cd "$gd" 2>/dev/null && pwd -P) || { echo "!! git dir does not resolve"; return 1; }
+  common="$gd"
+  if [[ -f "$gd/commondir" ]]; then
+    t=$(head -n 1 "$gd/commondir"); [[ "$t" == /* ]] || t="$gd/$t"
+    common=$(cd "$t" 2>/dev/null && pwd -P) || { echo "!! commondir does not resolve"; return 1; }
+  fi
+  for t in "$gd" "$common"; do
+    case "$t" in "$SANDBOX_DIR"/*) ;; *) echo "!! git dir resolves outside $SANDBOX_DIR: $t"; return 1 ;; esac
+  done
+  if [[ -d "$common/hooks" ]]; then
+    out=$(find "$common/hooks" -mindepth 1 ! -type d ! -name '*.sample' 2>&1) || bad=1
+    if [[ -n "$out" ]]; then echo "!! Non-sample git hooks:"; echo "$out" | sanitize; bad=1; fi
+  fi
+  [[ ! -e "$common/objects/info/alternates" ]] || { echo "!! objects/info/alternates (borrows objects from elsewhere)"; bad=1; }
+  [[ -f "$common/config" ]] || { echo "!! no config file in $common"; bad=1; }
+  for f in "$common/config" "$common/config.worktree" "$gd/config.worktree"; do
+    [[ -e "$f" ]] || continue
+    if ! names=$(git config --file "$f" --no-includes --name-only --list 2>&1); then
+      echo "!! cannot parse $f:"; echo "$names" | sanitize; bad=1; continue
+    fi
+    # Allowlist: everything else (url/pushurl/insteadOf, *.receivepack/uploadpack, core.*,
+    # include*, filter/diff/merge drivers, credential, aliases, ...) is shown for review.
+    names=$(printf '%s\n' "$names" | grep -Ev '^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)|branch\..+\.(remote|merge|rebase)|remote\.[^.]+\.fetch|user\.(name|email)|extensions\.objectformat)$' | sort -u || true)
+    [[ -n "$names" ]] || continue
+    echo "!! Config in $f to review:"; bad=1
+    while IFS= read -r n; do
+      git config --file "$f" --no-includes --get-all "$n" 2>/dev/null | head -n 5 | sanitize | cut -c 1-200 \
+        | sed "s|^|   $(printf '%s' "$n" | sanitize) = |"
+    done <<< "$names"
+  done
+  echo "Advisory only: the agent can change the repo right after this check. Don't run host git in"
+  echo "\$SANDBOX_DIR; move commits out with: sandbox import REPO CLONE"
+  return $bad
+}
+
+# Host git for bundles and host-owned clones: no hooks or fsmonitor, no remote transports
+# (only local files/bundles), and every received object is fsck-checked.
+hgit() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+      -c protocol.allow=never -c protocol.file.allow=always \
+      -c transfer.fsckObjects=true -c fetch.fsckObjects=true "$@"
+}
+
+# Bundle REFS (default: the checked-out branch) of a sandbox repo. `git bundle create` runs in
+# the container as the agent and streams to a host-owned file outside SANDBOX_DIR; host git
+# only ever reads that file. Sets BUNDLE.
+export_bundle() {
+  local rel wd head name tmp vt out
+  rel=$(sandbox_rel "${1:?usage: sandbox export REPO [REF...]}") || exit 1; shift
+  running || die "The sandbox isn't running (sandbox up)."
+  wd="/workspace/$rel"; [[ "$rel" != . ]] || wd=/workspace
+  if [[ $# -eq 0 ]]; then
+    head=$(compose exec -T -u agent -w "$wd" sandbox git symbolic-ref -q HEAD </dev/null) \
+      || die "No branch checked out in $rel; name the refs to export."
+    [[ "$head" =~ ^refs/heads/[A-Za-z0-9._/-]+$ ]] || die "Unexpected branch name; name the refs to export."
+    set -- "$head"
+  fi
+  mkdir -p "$BUNDLE_DIR"; chmod 700 "$BUNDLE_DIR"
+  tmp=$(mktemp "$BUNDLE_DIR/.tmp.XXXXXX"); add_cleanup "$tmp"
+  compose exec -T -u agent -w "$wd" sandbox git bundle create -q - "$@" </dev/null > "$tmp" \
+    || die "git bundle create failed in the sandbox."
+  vt=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-verify.XXXXXX"); add_cleanup "$vt"
+  hgit init -q --bare "$vt"
+  out=$(hgit --git-dir="$vt" bundle verify -q "$tmp" 2>&1) \
+    || die "Not a valid self-contained git bundle: $(printf '%s' "$out" | sanitize)"
+  [[ "$rel" != . ]] || rel="${SANDBOX_DIR##*/}"
+  name=$(printf '%s' "${rel##*/}" | tr -c 'A-Za-z0-9._-' '_')
+  BUNDLE="$BUNDLE_DIR/$name-$(date +%Y%m%d-%H%M%S).bundle"
+  [[ ! -e "$BUNDLE" ]] || BUNDLE="${BUNDLE%.bundle}-$$.bundle"
+  mv "$tmp" "$BUNDLE"
+  echo "Bundle: $BUNDLE"
+  hgit bundle list-heads "$BUNDLE" | sanitize | sed 's/^/  /'
+}
+
+# Export, then fetch the bundle's branches into refs/remotes/sandbox/* of a clone the user
+# made on the host. Nothing is pushed: the user reviews and pushes from the clone.
+import_bundle() {
+  local usage="usage: sandbox import REPO CLONE [REF...]"
+  local clone="${2:?$usage}" c gd t heads b lb up base remote IFS
+  [[ "$clone" == /* ]] || clone="$ORIG_PWD/$clone"
+  c=$(cd "$clone" 2>/dev/null && pwd -P) || die "Not a directory: $clone"
+  if overlaps "$c" "$SANDBOX_DIR" || overlaps "$c" "$ROOT"; then
+    die "$c overlaps $SANDBOX_DIR or $ROOT; import into a clone made on the host."
+  fi
+  # Check where the clone's git dir really is before running git there.
+  if [[ -d "$c/.git" ]]; then gd="$c/.git"
+  elif [[ -f "$c/.git" ]]; then
+    t=$(sed -n '1s/^gitdir: //p' "$c/.git"); [[ -n "$t" ]] || die "$c/.git has no gitdir: line."
+    [[ "$t" == /* ]] || t="$c/$t"; gd="$t"
+  else die "$c is not the top level of a git clone."
+  fi
+  gd=$(cd "$gd" 2>/dev/null && pwd -P) || die "Can't resolve the git dir of $c."
+  if [[ -f "$gd/commondir" ]]; then
+    t=$(head -n 1 "$gd/commondir"); [[ "$t" == /* ]] || t="$gd/$t"
+    t=$(cd "$t" 2>/dev/null && pwd -P) || die "Can't resolve the commondir of $c."
+    ! overlaps "$t" "$SANDBOX_DIR" || die "The git dir of $c is inside $SANDBOX_DIR."
+  fi
+  ! overlaps "$gd" "$SANDBOX_DIR" || die "The git dir of $c is inside $SANDBOX_DIR."
+
+  export_bundle "$1" "${@:3}"
+  heads=$(hgit bundle list-heads "$BUNDLE" | awk '$2 ~ /^refs\/heads\// {print substr($2, 12)}')
+  [[ -n "$heads" ]] || die "The bundle has no branches (only refs/heads/* are imported)."
+  hgit -C "$c" fetch -q --no-recurse-submodules --no-tags --no-write-fetch-head \
+    "$BUNDLE" '+refs/heads/*:refs/remotes/sandbox/*' || { rm -f "$BUNDLE"; die "Fetch from the bundle failed (bundle deleted)."; }
+
+  IFS=$'\n'; set -f
+  for b in $heads; do
+    # Compare with the upstream of the clone's branch of the same name, else of its HEAD.
+    lb=$b
+    up=$(hgit -C "$c" for-each-ref --format='%(refname)%09%(upstream)' refs/heads \
+           | awk -F '\t' -v r="refs/heads/$b" '$1 == r {print $2}')
+    if [[ -z "$up" ]]; then
+      lb=$(hgit -C "$c" symbolic-ref -q --short HEAD || true)
+      up=$(hgit -C "$c" for-each-ref --format='%(upstream)' "refs/heads/$lb" | head -n 1)
+    fi
+    base=${up:-HEAD}
+    remote=$(hgit -C "$c" config --get "branch.$lb.remote" || echo origin)
+    echo
+    echo "== sandbox/$b: $(hgit -C "$c" rev-list --count "$base..refs/remotes/sandbox/$b") new commit(s) vs ${base#refs/remotes/}"
+    hgit -C "$c" --no-pager log --no-decorate --format='%h %<(14,trunc)%an %s' -n 50 \
+      "$base..refs/remotes/sandbox/$b" | sanitize
+    hgit -C "$c" --no-pager diff --stat --no-ext-diff --no-textconv "$base...refs/remotes/sandbox/$b" 2>/dev/null \
+      | sanitize || true
+    printf '  review:  git -C %q log -p --no-ext-diff %q..%q\n' "$c" "${base#refs/remotes/}" "sandbox/$b"
+    printf '  push:    git -C %q push %q %q\n' "$c" "$remote" "refs/remotes/sandbox/$b:refs/heads/$b"
+  done
+  echo
+  echo "Nothing was pushed. Review the full diff (CI config too: pushing may run it) before pushing."
+}
+
+usage() {
+  cat <<EOF
+Usage: sandbox <command>
+  up            build (if needed) and start proxy + sandbox
+  shell         attach to tmux session "main" in the sandbox (starts it if needed)
+  exec CMD...   run a command in the sandbox as the agent user
+  logs [-f]     audit log summary (-f full JSON)
+  web           browse recorded flows in mitmweb at http://127.0.0.1:8081
+  status        show containers
+  selftest [--modes]
+                end-to-end security checks of the running stack (containers, network, policy
+                enforcement; audit log as oracle). --modes also tests log mode and a corrupt
+                mode file by switching modes for a few seconds, then restores the mode
+  down          stop everything (volumes / logins kept)
+  rebuild       rebuild both images from scratch and restart (pinned versions; bump the ARGs
+                in sandbox/Dockerfile to upgrade). After editing proxy/*.py:
+                docker compose up -d --build proxy
+
+Getting commits out (host git never runs inside \$SANDBOX_DIR):
+  export REPO [REF...]      git bundle of REFS (default: checked-out branch) -> bundles/
+  import REPO CLONE [REF...]
+                export, then fetch the bundle into CLONE (a clone you made on the host) as
+                refs/remotes/sandbox/*, and show the new commits. You review and push from CLONE.
+  check REPO    advisory scan of a sandbox repo for hooks/config that would run code in host git
+  REPO is a directory under \$SANDBOX_DIR (relative paths: from there, or from the current
+  directory if you are inside it).
+
+Egress policy (policy/strict.policy, shipped + policy/local.policy, yours, gitignored):
+  mode [strict|log]        show or switch live (no restart; sessions keep running).
+                           strict (default): allowlist only. log: allow all, tag would-deny
+  policy-check             validate the policy file
+  policy-test METHOD URL   what strict mode would do with one request
+  policy-report [N]        what was / would be blocked (optionally last N log lines)
+  policy-selftest          run the policy engine and credential-pinning tests
+
+Credential pinning (Anthropic/OpenAI hosts accept only your own pinned logins):
+  login [MIN|close]        open a login window (default 5 min): credentials used meanwhile
+                           are pinned; log in / start claude or codex, then: login close
+  pins [clear]             list pinned credential hashes; clear = remove all (restarts proxy)
+  denied [N]               hosts strict mode refused / would refuse, newest first
+  allow HOST [METHODS] [PATHS...]   add to policy/local.policy (default GET,HEAD, all
+                           paths); live
+  unallow HOST             remove a host's rules from policy/local.policy
+
+Environment:
+  SANDBOX_DIR=DIR   workspace (default ~/sandbox); refused if it is or contains ~ or this
+                    checkout, or overlaps ~/.ssh, ~/.aws, ~/.config, ~/Library, ...
+  AUDIT_BODIES=1    with up: also log request/response bodies (default: metadata only)
+  FLOW_FILE=/logs/flows.mitm   with up: record full flows for "sandbox web". UNREDACTED: tokens,
+                    API keys and bodies are written to logs/; delete the file when done
+
+Sandbox dir: $SANDBOX_DIR   Egress mode: $(current_mode)   (strict is the default)
+EOF
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in help|-h|--help) ;; *) validate_sandbox_dir ;; esac
+case "$cmd" in
+  up)      init; compose up -d --build --wait ;;
+  shell)   running || { init; compose up -d --build --wait; }
+           compose exec -u agent -w /workspace sandbox tmux new -A -s main ;;
+  exec)    compose exec -u agent -w /workspace sandbox "$@" ;;
+  logs)
+    touch logs/http-audit.jsonl
+    if [[ "${1:-}" == "-f" ]]; then tail -n 20 -F logs/http-audit.jsonl | jq .
+    else tail -n 50 -F logs/http-audit.jsonl \
+      | jq -r '[.ts, (.status // .direction // "ERR" | tostring), (.method // "WS"), .url, ((.req_body.size // .body.size // 0)|tostring)+"B"] | @tsv'
+    fi ;;
+  web)     docker run --rm -it -p 127.0.0.1:8081:8081 -v "$ROOT/logs:/logs:ro" \
+             --user "$USER_UID:$USER_GID" -e HOME=/tmp --entrypoint mitmweb "$MITM_IMAGE" \
+              --web-host 0.0.0.0 --no-web-open-browser -n -r /logs/flows.mitm ;;
+  status)  compose ps; echo; echo "egress mode: $(current_mode)"
+           echo "credential pins: $(pin_count), login window $(window_state)" ;;
+  login)   login_window "$@" ;;
+  pins)    pins_cmd "$@" ;;
+  mode)
+    if [[ -z "${1:-}" ]]; then echo "egress mode: $(current_mode)"; exit 0; fi
+    case "$1" in
+      strict|log) set_mode "$1" ;;
+      *) echo "usage: sandbox mode [strict|log]" >&2; exit 1 ;;
+    esac ;;
+  policy-check)    policy_py_files --check ;;
+  policy-test)     policy_py_files --test "${1:?METHOD}" "${2:?URL}" || true ;;
+  policy-report)   policy_report "${1:-}" ;;
+  policy-selftest) compose exec -T proxy python3 -I -B /addon/test_policy.py \
+                     && compose exec -T proxy python3 -I -B -W ignore /addon/test_audit.py ;;
+  selftest) . "$ROOT/bin/selftest.sh"; selftest "$@" ;;
+  denied)  denied "${1:-}" ;;
+  allow)   allow_host "$@" ;;
+  unallow) unallow_host "$@" ;;
+  down)    compose down ;;
+  rebuild) init; compose build --no-cache --pull && compose up -d --wait ;;
+  check)   check_repo "$@" && echo "OK: no hooks or risky config found (right now)." ;;
+  export)  export_bundle "$@" ;;
+  import)  import_bundle "$@" ;;
+  push)    die "'sandbox push' was removed: host git must not run inside an agent-controlled repo.
+Use: sandbox import REPO CLONE   (fetches into CLONE as sandbox/*; you review and push from CLONE)" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac

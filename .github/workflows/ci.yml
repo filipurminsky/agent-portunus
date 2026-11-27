@@ -1,0 +1,66 @@
+# CI: the same checks a contributor runs locally (docs/agents/testing.md), on Linux.
+# No secrets are used or needed; pull requests from forks run with a read-only token.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: unit tests, lint, policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Policy engine, redaction, pinning, model API guard (host Python)
+        run: python3 -I proxy/test_policy.py
+      - name: Shell syntax
+        run: |
+          bash -n bin/sandbox
+          bash -n bin/selftest.sh
+          sh -n sandbox/entrypoint.sh
+          sh -n sandbox/sync-dotfiles
+      - name: shellcheck
+        run: shellcheck -S warning bin/sandbox bin/selftest.sh sandbox/entrypoint.sh sandbox/sync-dotfiles
+      - name: Shipped policy is valid
+        run: python3 -I proxy/policy.py --check policy/strict.policy
+      - name: Proxy image pin matches bin/sandbox
+        run: |
+          from=$(sed -n 's/^FROM //p' proxy/Dockerfile | head -n 1)
+          grep -qxF "MITM_IMAGE=$from" bin/sandbox || { echo "proxy/Dockerfile FROM ($from) != MITM_IMAGE in bin/sandbox"; exit 1; }
+
+  e2e:
+    name: end-to-end selftest (real stack)
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and start (generates a throwaway CA)
+        run: bin/sandbox up
+      - name: Policy and pinning tests inside the proxy
+        run: bin/sandbox policy-selftest
+      - name: Selftest, all modes
+        run: bin/sandbox selftest --modes
+      - name: Diagnostics
+        if: failure()
+        run: |
+          docker compose ps
+          docker compose logs --tail 100
+          tail -n 50 logs/http-audit.jsonl | jq -c '{ts, type, host, method, url, v: .policy.verdict, reason: (.reason // .policy.reason)}' || true
+      - name: Stop
+        if: always()
+        run: bin/sandbox down

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Copy read-only host dotfiles into the writable sandbox home.
+# Edits made inside the sandbox never reach the host.
+set -eu
+for name in nvim tmux lazygit yazi; do
+  src=/host-config/$name
+  dst=$HOME/.config/$name
+  if [ -d "$src" ]; then
+    rm -rf "$dst"
+    cp -R "$src" "$dst"
+  fi
+done

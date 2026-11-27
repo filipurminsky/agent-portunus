@@ -202,11 +202,14 @@ docs.cloudflare.com      GET,HEAD
 prometheus.io            GET,HEAD
 grafana.com              GET,HEAD
 
-# ── claude.ai connectors ─────────────────────────────────────────────────────────
-# Lets Claude use your organization's claude.ai connectors (Drive, Slack, ...). Those can
-# write to external services, so this is a deliberate exfiltration path. Use "[connectors] off"
-# to disable.
-[connectors]
+# ── claude.ai connectors (off by default) ────────────────────────────────────────
+# Connectors are the integrations in your claude.ai account (Drive, Gmail, Slack, GitHub, ...).
+# Calls go to mcp-proxy.anthropic.com, and Anthropic's servers reach the service with logins
+# kept in your account: the proxy never sees the real destination (a Slack channel, an email
+# recipient), and many connectors can write. That is a way out around everything else here.
+# They also bring others' content (mail, docs) into the agent's context. To use them in the
+# sandbox anyway, put "mcp-proxy.anthropic.com  *" in policy/local.policy.
+[connectors] off
 mcp-proxy.anthropic.com  *
 
 # ── Company / private hosts ──────────────────────────────────────────────────────

@@ -129,7 +129,7 @@ The policy is read-only (GET/HEAD) everywhere except where a write is unavoidabl
 | docs | ~55 first-party documentation sites (languages, frameworks, databases, tools), GET only (for Claude's WebFetch) | user-content hosts like `*.readthedocs.io`, `*.github.io` |
 | docs-cloud | AWS, GCP, Azure, Kubernetes, Helm, Terraform docs, GET only | cloud APIs (`*.amazonaws.com` etc.) |
 | dockerhub (**off**) | image pulls for daemonless tools (crane, skopeo), hub.docker.com | push; off because anyone can own a namespace and read its pull reports |
-| connectors | `mcp-proxy.anthropic.com` (claude.ai connectors) | turn off with `[connectors] off` |
+| connectors (**off**) | `mcp-proxy.anthropic.com`: your claude.ai connectors (Drive, Gmail, Slack, ...) | off because Anthropic's servers deliver connector writes outside this proxy; to use them, add `mcp-proxy.anthropic.com *` to `policy/local.policy` |
 | *your own* (`policy/local.policy`) | your company's domains, anything added with `sandbox allow`; gitignored, never committed | hosts on private IPs (still blocked by the non-public-address rule) |
 
 The proxy merges two files live (rules are a union): the shipped `policy/strict.policy` and
@@ -447,12 +447,14 @@ Desktop for Mac without Docker Business (Enhanced Container Isolation).
    a second copy of this checkout (separate volumes) with a different `SANDBOX_DIR`.
 3. In `log` mode, exfiltration to public hosts is detectable after the fact, not prevented.
    In `strict` mode, the channels left are the ones that must accept data: the model APIs
-   (`api.anthropic.com`, `chatgpt.com/backend-api`, `api.openai.com`) and, if enabled,
-   connectors. A prompt-injected agent holding *someone else's* API key could send data through
-   them; the proxy can't tell accounts apart. The model APIs can also be told to fetch a URL
-   (server-side web fetch, remote MCP servers). GET-only hosts can still carry data in URLs, but
-   only to sites whose request logs an attacker can't read; that is why user-content hosts
-   are excluded.
+   (`api.anthropic.com`, `chatgpt.com/backend-api`, `api.openai.com`), and connectors if you
+   turn them back on. Credential pinning keeps that data in *your* accounts, and the model API
+   guard refuses the known features that make a provider fetch a URL. What remains: the guard
+   is a list of known features, so a provider feature it doesn't know could still fetch a URL;
+   OpenAI hosts still allow writes on every path until Codex's endpoints are known; and
+   anything your own account can do through these APIs, an injected agent can do too.
+   GET-only hosts can still carry data in URLs, but only to sites whose request logs an
+   attacker can't read; that is why user-content hosts are excluded.
 4. Claude's WebSearch and Codex's web search run on the providers' servers, outside the proxy.
 5. Tools that pin certificates or ignore proxy env vars will fail (visibly, as `tls_failed`
    records) rather than bypass the log.

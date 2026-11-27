@@ -352,6 +352,10 @@ class ShippedPolicyTests(unittest.TestCase):
     def test_go_group_off(self):
         self.assertIs(self.p.groups.get("go"), False)
 
+    def test_connectors_group_off(self):
+        self.assertIs(self.p.groups.get("connectors"), False)
+        self.assertFalse(self.p.host_known("mcp-proxy.anthropic.com"))
+
     def test_expected(self):
         allow = [
             # every write Claude Code made in a logged-in session (strict mode)
@@ -394,6 +398,8 @@ class ShippedPolicyTests(unittest.TestCase):
             ("platform.claude.com", "POST", "/v1/organizations/invites"),
             ("claude.ai", "POST", "/api/organizations/o/chat_conversations/c/share"),
             ("sso.claude.com", "POST", "/"),
+            # claude.ai connectors reach Slack/Drive/mail from Anthropic's side ([connectors] off)
+            ("mcp-proxy.anthropic.com", "POST", "/v1/mcp/mcpsrv_x"),
             ("storage.googleapis.com", "GET", "/bucket/x"),
             ("example.com", "GET", "/"),
             ("ghcr.io", "GET", "/"),

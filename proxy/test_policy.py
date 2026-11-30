@@ -341,7 +341,7 @@ class ShippedPolicyTests(unittest.TestCase):
         here = os.path.dirname(os.path.abspath(__file__))
         candidates = [os.environ.get("POLICY_FILE", ""), "/policy/strict.policy",
                       os.path.join(here, "..", "policy", "strict.policy")]
-        path = next(p for p in candidates if p and os.path.exists(p))
+        path = cls.path = next(p for p in candidates if p and os.path.exists(p))
         with open(path) as f:
             rules, cls.errors, groups = P.parse(f.read())
         cls.p = P.Policy(rules, groups)
@@ -355,6 +355,32 @@ class ShippedPolicyTests(unittest.TestCase):
     def test_connectors_group_off(self):
         self.assertIs(self.p.groups.get("connectors"), False)
         self.assertFalse(self.p.host_known("mcp-proxy.anthropic.com"))
+
+    def test_dockerhub_group_off(self):
+        self.assertIs(self.p.groups.get("dockerhub"), False)
+        self.assertFalse(self.p.check("registry-1.docker.io", "GET", "/v2/")[0])
+
+    def test_dockerhub_rules_when_enabled(self):
+        # README: enable by copying the group's rules into local.policy. Pull-only either way.
+        with open(self.path) as f:
+            text = f.read().replace("[dockerhub] off", "[dockerhub]")
+        rules, errors, groups = P.parse(text)
+        self.assertEqual(errors, [])
+        p = P.Policy(rules, groups)
+        blob = "/registry-v2/docker/registry/v2/blobs/sha256/06/0629/data"
+        for case in [("registry-1.docker.io", "HEAD", "/v2/library/alpine/manifests/3.22"),
+                     ("registry-1.docker.io", "GET", "/v2/library/alpine/blobs/sha256:0629"),
+                     ("auth.docker.io", "GET", "/token"),
+                     ("production.cloudfront.docker.com", "GET", blob),
+                     ("production.cloudflare.docker.com", "GET", blob)]:
+            self.assertTrue(p.check(*case)[0], case)
+        for case in [("registry-1.docker.io", "POST", "/v2/me/x/blobs/uploads/"),
+                     ("registry-1.docker.io", "PATCH", "/v2/me/x/blobs/uploads/u1"),
+                     ("registry-1.docker.io", "PUT", "/v2/me/x/manifests/latest"),
+                     ("auth.docker.io", "POST", "/token"),
+                     ("production.cloudfront.docker.com", "GET", "/other"),
+                     ("ghcr.io", "GET", "/v2/")]:
+            self.assertFalse(p.check(*case)[0], case)
 
     def test_expected(self):
         allow = [
@@ -407,6 +433,9 @@ class ShippedPolicyTests(unittest.TestCase):
             ("proxy.golang.org", "GET", "/evil.com/data/@v/list"),
             ("sum.golang.org", "GET", "/lookup/evil.com/x@v1.0.0"),
             ("pkg.go.dev", "GET", "/evil.com/data"),
+            # Docker Hub: anyone can own a namespace and read its pull reports ([dockerhub] off)
+            ("registry-1.docker.io", "GET", "/v2/library/alpine/manifests/3.22"),
+            ("production.cloudfront.docker.com", "GET", "/registry-v2/docker/registry/v2/blobs/x"),
         ]
         for case in allow:
             self.assertTrue(self.p.check(*case)[0], case)

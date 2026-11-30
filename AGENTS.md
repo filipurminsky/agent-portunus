@@ -5,18 +5,21 @@ Guidance for AI agents working on this repository. User-facing docs are in `READ
 A Docker sandbox for running Claude Code and Codex. The agent container sees only
 `$SANDBOX_DIR` (default `~/sandbox`) at `/workspace`, and its only way to the internet is a
 TLS-intercepting mitmproxy container that audit-logs every request and enforces an egress
-policy (`log` or `strict` mode, switched live).
+policy (`log` or `strict` mode, switched live). On macOS it runs on Docker Desktop or on a
+dedicated Colima VM (`sandbox vm`), which mounts only what the stack needs and adds Sysbox so
+the agent can have its own Docker daemon.
 
 **This is security tooling.** A change that "just makes it work" by widening access is a
 regression unless the user explicitly asked for it. Read
 [security invariants](docs/agents/security-invariants.md) before touching
-`docker-compose.yml`, `sandbox/`, or `proxy/`.
+`docker-compose*.yml`, `sandbox/`, `proxy/`, `policy/`, or `bin/sandbox`.
 
 ## Layout
 
 | Path | Role |
 |---|---|
-| `docker-compose.yml` | two networks: `internal` (sandbox + proxy, `internal: true`) and `egress` (proxy only) |
+| `docker-compose.yml` | two networks: `internal` (sandbox + proxy, `internal: true`) and `egress` (proxy only); project name = `COMPOSE_PROJECT_NAME` (set by `bin/sandbox`, default `agent-portunus`) |
+| `docker-compose.dind.yml` | `docker` service (on `internal` too): Docker daemon for the agent under Sysbox; added only when the daemon has `sysbox-runc` |
 | `sandbox/Dockerfile`, `entrypoint.sh`, `sync-dotfiles` | Ubuntu 24.04 image, non-root `agent`, CA install, read-only dotfile copy |
 | `proxy/Dockerfile`, `launch.py`, `healthcheck.py` | proxy image: addon baked in, launcher (no `-s`, no reload, exits if the addon fails), enforcement-proving healthcheck |
 | `proxy/audit.py` | mitmproxy addon: connect gatekeeper, policy enforcement, revocation, JSONL audit log |
@@ -31,17 +34,20 @@ regression unless the user explicitly asked for it. Read
 | `policy/mode` | runtime state `log`/`strict` (missing/invalid = strict), written by the host, gitignored |
 | `policy/pin-window` | login window end (epoch s), written by `sandbox login`, gitignored |
 | `state/pins.json` | SHA-256 hashes of pinned AI credentials; proxy-only mount, gitignored |
-| `bin/sandbox` | host-side bash wrapper for everything (up, shell, mode, allow, denied, import, ...) |
+| `bin/sandbox` | host-side bash wrapper for everything (up, shell, mode, allow, denied, send, import, vm, ...); `vm_mounts` = what the Colima VM sees |
 | `bin/selftest.sh` | `sandbox selftest [--modes]`: end-to-end checks of the running stack, audit log as oracle |
 | `logs/`, `ca/`, `bundles/` | audit log, proxy CA private key, exported git bundles; gitignored, never commit or print keys |
 
-## Quick checks (no containers needed)
+## Quick checks (no Docker needed)
 
 ```sh
 python3 proxy/test_policy.py          # policy engine + shipped-policy expectations
 bash -n bin/sandbox                   # wrapper syntax
-bin/sandbox policy-check              # validate strict.policy
+python3 proxy/policy.py --check policy/strict.policy   # validate the shipped policy
 ```
+
+`bin/sandbox policy-check` validates `strict.policy` + `local.policy` with the proxy's Python,
+so it needs a Docker daemon (on Colima: the VM running).
 
 With the stack running, `bin/sandbox selftest` checks the invariants end to end.
 
@@ -55,7 +61,8 @@ With the stack running, `bin/sandbox selftest` checks the invariants end to end.
 ## Detailed instructions
 
 - [Security invariants](docs/agents/security-invariants.md): mounts, network, IP block,
-  fail-closed, domain fronting, hardening, logging
+  fail-closed, domain fronting, hardening, pinning, logging, Docker inside the sandbox
+  (Sysbox only), Colima VM mounts
 - [Editing the strict policy](docs/agents/strict-policy.md): format and what may be allowed
 - [Code conventions](docs/agents/conventions.md): bash 3.2, Python, pinned versions, docs sync
 - [Testing and verification](docs/agents/testing.md): container checks, restart rules

@@ -1,3 +1,21 @@
+# yazi, built from source at the same commit as the host's (Homebrew `yazi --HEAD`, see
+# `brew info yazi`): the host's config and plugins use yazi's unreleased plugin API
+# (File.stat, ...), which the v26.9.1 release binary lacks. Pinned: Rust image digest
+# (>= the commit's rust-version), commit, sha256 of GitHub's source tarball; crates via
+# Cargo.lock (--locked). To update: new commit SHA, then
+#   curl -fsSL https://github.com/sxyazi/yazi/archive/<SHA>.tar.gz | shasum -a 256
+#   docker buildx imagetools inspect rust:<VER>-bookworm   # the top-level "Digest"
+FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS yazi
+ARG YAZI_COMMIT=40a91421893bfd1ae02ef7a55afd41f886558d8c
+ARG YAZI_SRC_SHA256=f98e84d6d79523dfecdd0a2eebaad7f66b4f4332f12b57605311c9c98b11275d
+RUN set -eu; \
+    curl -fsSL -o /tmp/yazi.tar.gz "https://github.com/sxyazi/yazi/archive/${YAZI_COMMIT}.tar.gz"; \
+    echo "${YAZI_SRC_SHA256}  /tmp/yazi.tar.gz" | sha256sum -c -; \
+    mkdir /src; tar -xzf /tmp/yazi.tar.gz -C /src --strip-components=1; \
+    cd /src; cargo build --release --locked -p yazi-fm -p yazi-cli; \
+    install -m 755 target/release/yazi target/release/ya /usr/local/bin/; \
+    yazi --version
+
 # Base pinned by multi-arch index digest (ubuntu:24.04 as of 2026-11-27). To update:
 #   docker buildx imagetools inspect ubuntu:24.04   # copy the top-level "Digest"
 FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
@@ -8,7 +26,7 @@ ARG TARGETARCH
 #   Neovim: sha256 = the "digest" of each release asset on GitHub
 #           (gh release view <tag> -R neovim/neovim --json assets)
 #   CLIs:   npm view @anthropic-ai/claude-code version; npm view @openai/codex version
-#   lazygit, yazi, delta, glow, ouch: sha256 = the "digest" of each release asset
+#   lazygit, delta, glow, ouch: sha256 = the "digest" of each release asset
 #           (gh release view <tag> -R <repo> --json assets); versions match the host's where possible
 ARG NODE_VERSION=22.23.5-1nodesource1
 # NodeSource repo signing key ("NSolid <nsolid-gpg@nodesource.com>"), per nodesource/distributions
@@ -19,11 +37,6 @@ ARG NVIM_SHA256_ARM64=8f1f64a0bdb97247034038c3823c6cbad5bdf9ecd5751b85494b71c3ee
 ARG LAZYGIT_VERSION=0.66.3
 ARG LAZYGIT_SHA256_AMD64=0a23f429a95f0d09db298b3c291536d818de066aa5a85c255806f0490ff6656b
 ARG LAZYGIT_SHA256_ARM64=ac0b48237f3d0283813e7154ec063237e519532feb0470c0881a1793ee78fd42
-# Not the host's "26.5.6": that's a HEAD build with newer code; the host's plugins (git.yazi)
-# need >= 26.8.15.
-ARG YAZI_VERSION=26.9.1
-ARG YAZI_SHA256_AMD64=a02fe91d3304294048c681f010f1100856872a4e98ecf6927328e888d40a6ad2
-ARG YAZI_SHA256_ARM64=02807f08d6b589b65b7516a4e259d83f5995d7a23bb12b3a155141385b370b3a
 ARG DELTA_VERSION=0.22.0
 ARG DELTA_SHA256_AMD64=10d20fd7b7e0350e7996ff191a68bfd52093a2361c72b08f6fa10b31dd6782ce
 ARG DELTA_SHA256_ARM64=9f462d3ffb74d188964f2f0c408619f1d63f60425f87f3dce83bab0db1c71313
@@ -89,7 +102,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       zoxide mediainfo 7zip poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# lazygit, yazi (+ ya), delta, glow, ouch: release binaries, sha256-verified before extraction
+# lazygit, delta, glow, ouch: release binaries, sha256-verified before extraction
 RUN set -eu; \
     case "$TARGETARCH" in \
       amd64) R=x86_64; G=x86_64; i=1 ;; \
@@ -114,15 +127,26 @@ RUN set -eu; \
     gh=https://github.com; \
     fetch "$gh/jesseduffield/lazygit/releases/download/v${LAZYGIT_VERSION}/lazygit_${LAZYGIT_VERSION}_linux_${G}.tar.gz" \
       "$(pick "$LAZYGIT_SHA256_AMD64" "$LAZYGIT_SHA256_ARM64")" lazygit; \
-    fetch "$gh/sxyazi/yazi/releases/download/v${YAZI_VERSION}/yazi-${R}-unknown-linux-gnu.zip" \
-      "$(pick "$YAZI_SHA256_AMD64" "$YAZI_SHA256_ARM64")" yazi ya; \
     fetch "$gh/dandavison/delta/releases/download/${DELTA_VERSION}/delta-${DELTA_VERSION}-${R}-unknown-linux-gnu.tar.gz" \
       "$(pick "$DELTA_SHA256_AMD64" "$DELTA_SHA256_ARM64")" delta; \
     fetch "$gh/charmbracelet/glow/releases/download/v${GLOW_VERSION}/glow_${GLOW_VERSION}_Linux_${G}.tar.gz" \
       "$(pick "$GLOW_SHA256_AMD64" "$GLOW_SHA256_ARM64")" glow; \
     fetch "$gh/ouch-org/ouch/releases/download/${OUCH_VERSION}/ouch-${R}-unknown-linux-gnu.tar.gz" \
       "$(pick "$OUCH_SHA256_AMD64" "$OUCH_SHA256_ARM64")" ouch; \
-    for b in lazygit yazi ya delta glow ouch; do "$b" --version >/dev/null; done
+    for b in lazygit delta glow ouch; do "$b" --version >/dev/null; done
+
+COPY --from=yazi /usr/local/bin/yazi /usr/local/bin/ya /usr/local/bin/
+RUN yazi --version && ya --version
+
+# Docker CLI + compose/buildx plugins (static binaries) for the Sysbox Docker daemon of
+# docker-compose.dind.yml. No daemon and no socket here; without that service it can't
+# connect to anything. Image pinned by index digest; to update:
+#   docker buildx imagetools inspect docker:<VERSION>-cli   # the top-level "Digest"
+COPY --from=docker:29.10.0-cli@sha256:34507eb5069d8be82c95dd3b6987d4250fd5fee49b82e2509b7d7a7030740d6d \
+     /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:29.10.0-cli@sha256:34507eb5069d8be82c95dd3b6987d4250fd5fee49b82e2509b7d7a7030740d6d \
+     /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
+RUN docker --version && docker compose version
 
 # Non-root user (replace the stock "ubuntu" user)
 RUN userdel -r ubuntu 2>/dev/null || true \

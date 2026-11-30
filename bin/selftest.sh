@@ -97,7 +97,7 @@ for f in sorted(glob.glob("/addon/*.py")):
     print(hashlib.sha256(open(f, "rb").read()).hexdigest(), os.path.basename(f))' 2>&1 || true)
   want=$(cd proxy && for f in *.py; do printf '%s %s\n' "$(shasum -a 256 "$f" | cut -d' ' -f1)" "$f"; done)
   if [[ "$out" == "$want" ]]; then st_ok "proxy addon code equals proxy/*.py"
-  else st_bad "proxy addon code equals proxy/*.py" "rebuild: docker compose up -d --build proxy"; fi
+  else st_bad "proxy addon code equals proxy/*.py" "rebuild: sandbox up proxy"; fi
   st_is "proxy base image pin equals MITM_IMAGE in bin/sandbox" \
     "$(sed -n 's/^FROM //p' proxy/Dockerfile | head -n 1)" "$MITM_IMAGE"
   st_is "proxy is healthy (enforcement probe)" "$(jq -r '.[0].State.Health.Status' <<<"$pj")" healthy
@@ -185,7 +185,8 @@ for f in sorted(glob.glob("/addon/*.py")):
   st_is "sandbox: external DNS does not resolve" "$(grep -c '^dns:' <<<"$out")" 0
   st_is "sandbox: direct connection bypassing the proxy fails" "$(grep -c '^direct:' <<<"$out")" 0
 
-  st_file_sharing
+  if [[ "${DOCKER_CONTEXT:-}" == "$VM_CONTEXT" ]]; then st_vm_mounts; else st_file_sharing; fi
+  if dind_enabled; then st_dind; fi
 
   for f in test_policy.py:"policy engine unit tests" test_audit.py:"credential pinning tests (real addon hooks)"; do
     if compose exec -T proxy python3 -I -B -W ignore "/addon/${f%%:*}" >/dev/null 2>&1; then
@@ -214,6 +215,52 @@ st_file_sharing() {
     fi
   done <<< "$dirs"
   st_ok "Docker Desktop file sharing doesn't include your whole home folder"
+}
+
+# Colima VM (`sandbox vm`): the host paths the VM itself mounts, read from inside the VM.
+# Unlike Docker Desktop's file sharing, this bounds what an escape into the VM can reach.
+st_vm_mounts() {
+  local got
+  if ! got=$(vm_actual_mounts 2>/dev/null) || [[ -z "$got" ]]; then
+    st_bad "Colima VM: mounts readable (colima ssh)"; return 0
+  fi
+  if awk -F'\t' -v h="$HOME" '$1 == h || index(h "/", $1 "/") == 1 {f = 1} END {exit !f}' <<<"$got"; then
+    st_bad "Colima VM: home folder not mounted" "$(tr '\t\n' ' ;' <<<"$got")"
+  else st_ok "Colima VM: home folder not mounted"; fi
+  st_is "Colima VM: mounts exactly what the stack needs" "$(tr '\t\n' ' ;' <<<"$got")" \
+    "$(vm_mounts | sort | tr '\t\n' ' ;')"
+}
+
+# Docker inside the sandbox (docker-compose.dind.yml): a Sysbox container, never privileged,
+# internal network only, no host paths beyond the workspace and the CA cert, TLS client
+# certs required.
+st_dind() {
+  local id dj out
+  id=$(compose ps -q docker 2>/dev/null || true)
+  if [[ -z "$id" ]]; then st_bad "docker (Sysbox) service is running"; return 0; fi
+  dj=$(docker inspect "$id")
+  st_is "docker: runtime sysbox-runc" "$(jq -r '.[0].HostConfig.Runtime' <<<"$dj")" sysbox-runc
+  st_is "docker: not privileged" "$(jq -r '.[0].HostConfig.Privileged' <<<"$dj")" false
+  st_is "docker: on the internal network only" \
+    "$(jq -r '.[0].NetworkSettings.Networks | keys | map(endswith("_internal")) | (length == 1 and all)' <<<"$dj")" true
+  st_is "docker: publishes no ports" \
+    "$(jq -r '[.[0].HostConfig.PortBindings // {} | to_entries[]] | length' <<<"$dj")" 0
+  st_is "docker: bind mounts (rw/ro)" \
+    "$(jq -r '[.[0].Mounts[] | select(.Type == "bind") | .Destination + ":" + (if .RW then "rw" else "ro" end)] | sort | join(",")' <<<"$dj")" \
+    "/run/mitm-ca.pem:ro,/workspace:rw"
+  st_is "docker: no host Docker socket" \
+    "$(jq -r '[.[0].Mounts[] | select(.Type == "bind" and (.Source | test("docker\\.sock")))] | length' <<<"$dj")" 0
+  out=$(compose exec -T docker awk 'NR > 1 && $2 == "00000000" {print "route4"}' /proc/net/route </dev/null 2>&1 || true)
+  st_is "docker: no default route (its containers can't get out either)" "$(grep -c route4 <<<"$out")" 0
+
+  out=$(compose exec -T -u agent sandbox bash -c '
+    docker version --format "server: {{.Server.Version}}" 2>/dev/null
+    echo "nocert: $(curl --noproxy "*" -s -m 4 -o /dev/null -w "%{http_code}" --cacert /run/docker-certs/ca.pem https://docker:2376/version)"
+    echo "plain: $(curl --noproxy "*" -s -m 4 -o /dev/null -w "%{http_code}" http://docker:2375/version)"
+    true' </dev/null 2>&1 || true)
+  st_is "sandbox: reaches its Docker daemon over TLS" "$(grep -c '^server: [0-9]' <<<"$out")" 1
+  st_is "docker: refuses TLS clients without the client cert" "$(awk '/^nocert:/ {print $2}' <<<"$out")" 000
+  st_is "docker: no plain-TCP API (:2375)" "$(awk '/^plain:/ {print $2}' <<<"$out")" 000
 }
 
 st_strict() {

@@ -1,0 +1,63 @@
+# Docker inside the sandbox: a separate Docker daemon the agent controls (Testcontainers,
+# `docker compose` in tests), isolated by the Sysbox runtime instead of --privileged.
+# bin/sandbox adds this file only when the daemon has the sysbox-runc runtime (the Colima VM
+# from `sandbox vm start`); there is no privileged fallback. See
+# docs/agents/security-invariants.md ("Docker inside the sandbox").
+services:
+  docker:
+    # docker:29.10.0-dind (index digest). To update:
+    #   docker buildx imagetools inspect docker:<VERSION>-dind   # the top-level "Digest"
+    image: docker:29.10.0-dind@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c
+    runtime: sysbox-runc
+    hostname: docker
+    # internal only, like the sandbox: no route out; image pulls go through the proxy (and
+    # its policy). Containers the agent starts in here have no way out either.
+    networks: [internal]
+    # Trust the proxy CA for registry pulls (dockerd is Go: SSL_CERT_FILE replaces the
+    # system pool, so the bundle is system CAs + proxy CA).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - cat /etc/ssl/certs/ca-certificates.crt /run/mitm-ca.pem > /etc/ssl/proxy-bundle.pem && exec dockerd-entrypoint.sh "$$@"
+      - --
+    environment:
+      DOCKER_TLS_CERTDIR: /certs   # TLS on :2376 with client certs; plain :2375 is off
+      SSL_CERT_FILE: /etc/ssl/proxy-bundle.pem   # not /tmp: the dind script mounts a tmpfs there
+      HTTP_PROXY: http://proxy:8080
+      HTTPS_PROXY: http://proxy:8080
+      NO_PROXY: localhost,127.0.0.1
+    volumes:
+      # Same path as in the sandbox, so `-v /workspace/...` in tests means the same files.
+      # Nothing else from the host: no Docker socket, no other bind mounts.
+      - ${SANDBOX_DIR:-${HOME}/sandbox}:/workspace
+      - ./ca/mitmproxy-ca-cert.pem:/run/mitm-ca.pem:ro
+      - docker-data:/var/lib/docker
+      - docker-certs-ca:/certs/ca          # TLS CA key: this container only
+      - docker-certs-client:/certs/client  # client cert + key: shared with the sandbox
+    healthcheck:
+      test: ["CMD", "docker", "info", "--format", "{{.ID}}"]
+      start_period: 60s
+      start_interval: 1s
+      interval: 60s
+      timeout: 5s
+      retries: 3
+    pids_limit: 4096
+    mem_limit: 8g
+    cpus: 4
+    restart: unless-stopped
+
+  sandbox:
+    environment:
+      DOCKER_HOST: tcp://docker:2376
+      DOCKER_TLS_VERIFY: "1"
+      DOCKER_CERT_PATH: /run/docker-certs
+      # Containers started in `docker` publish their ports on it (Testcontainers: docker:<port>).
+      NO_PROXY: localhost,127.0.0.1,docker
+      no_proxy: localhost,127.0.0.1,docker
+    volumes:
+      - docker-certs-client:/run/docker-certs:ro
+
+volumes:
+  docker-data:
+  docker-certs-ca:
+  docker-certs-client:

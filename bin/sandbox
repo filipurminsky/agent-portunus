@@ -22,6 +22,29 @@ YAZI_ENTRIES="yazi.toml keymap.toml theme.toml init.lua package.toml plugins fla
 LOCK=policy/.strict.lock        # mkdir lock for every write to policy/ (strict.policy, mode)
 BUNDLE_DIR="$ROOT/bundles"      # host-owned; `export` writes git bundles here
 
+# Compose project: names the containers, volumes (logins), image tags and the Colima VM. A
+# second checkout with its own logins, workspace and VM sets another one, e.g.
+# COMPOSE_PROJECT_NAME=agent-portunus-personal (overrides `name:` in docker-compose.yml).
+PROJECT="${COMPOSE_PROJECT_NAME:-agent-portunus}"
+[[ "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || {
+  echo "COMPOSE_PROJECT_NAME must be lowercase letters, digits, '-' or '_' (got '$PROJECT')." >&2; exit 1; }
+export COMPOSE_PROJECT_NAME="$PROJECT"
+
+# Colima VM (`sandbox vm start`): a dedicated profile whose VM sees only the host paths in
+# vm_mounts. Its Docker context is used whenever it exists, unless DOCKER_HOST or
+# DOCKER_CONTEXT already pick a daemon (DOCKER_CONTEXT=desktop-linux: Docker Desktop).
+VM_PROFILE="$PROJECT"
+VM_CONTEXT="colima-$VM_PROFILE"
+if [[ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ]] && docker context inspect "$VM_CONTEXT" >/dev/null 2>&1; then
+  export DOCKER_CONTEXT="$VM_CONTEXT"
+fi
+# Sysbox (installed in the VM by its provision script): runtime for the `docker` service
+# (docker-compose.dind.yml). sha256 = the release's "Checksums" section, which equals the
+# GitHub asset digest (gh release view v<VER> -R nestybox/sysbox --json assets).
+SYSBOX_VERSION=0.7.1
+SYSBOX_SHA256_AMD64=9d6d5484f980d0a17f86c492c1262015c2afb66280bdb97215b79fde6a0261c5
+SYSBOX_SHA256_ARM64=04ca894ae0b53f0fa54eaacc173ce40363c9a95ea5450f773716a84ef650a69b
+
 die() { echo "$*" >&2; exit 1; }
 
 # Temp files / lock removed on every exit path. Newline-separated (paths may contain spaces).
@@ -86,9 +109,51 @@ validate_sandbox_dir() {
   export SANDBOX_DIR="$c"; SANDBOX_DIR_OK=1
 }
 
+# Docker inside the sandbox (docker-compose.dind.yml): only on a daemon that has the Sysbox
+# runtime, never as a privileged container. SANDBOX_DIND=0 turns it off.
+DIND=""
+
+# Checkouts (canonical paths) that own containers of $PROJECT on a daemon. Args: "-a" for
+# stopped ones too (or ""), then an optional command prefix (env -u DOCKER_CONTEXT ...).
+project_dirs() {
+  local all="$1" d; shift
+  "$@" docker ps $all --filter "label=com.docker.compose.project=$PROJECT" \
+      --format '{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null | sort -u |
+    while IFS= read -r d; do
+      [[ -n "$d" ]] || continue
+      (cd "$d" 2>/dev/null && pwd -P) || printf '%s\n' "$d"
+    done | sort -u
+}
+
+# Same project name from another checkout = its containers and volumes (logins) would be
+# taken over or stopped. Checked once per run, before the first compose command.
+PROJECT_OK=""
+check_project_owner() {
+  [[ -z "$PROJECT_OK" ]] || return 0
+  local d
+  while IFS= read -r d; do
+    [[ "$d" == "$ROOT" ]] || die "Docker project '$PROJECT' belongs to another checkout: $d
+Set a different COMPOSE_PROJECT_NAME for this one (README: Caveats)."
+  done < <(project_dirs -a)
+  PROJECT_OK=1
+}
+
+dind_enabled() {
+  if [[ -z "$DIND" ]]; then
+    DIND=0
+    if [[ "${SANDBOX_DIND:-1}" != 0 ]] \
+       && docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"sysbox-runc"'; then
+      DIND=1
+    fi
+  fi
+  [[ "$DIND" == 1 ]]
+}
+
 compose() {
   validate_sandbox_dir
+  check_project_owner
   local files=(-f docker-compose.yml) vols="" e
+  if dind_enabled; then files+=(-f docker-compose.dind.yml); fi
   # Forward company-managed Claude Code policy into the sandbox if IT installed one.
   if [[ -f "$MANAGED_SETTINGS" ]]; then
     vols="$vols"$'\n'"      - \"$MANAGED_SETTINGS:/etc/claude-code/managed-settings.json:ro\""
@@ -518,17 +583,16 @@ export_bundle() {
   hgit bundle list-heads "$BUNDLE" | sanitize | sed 's/^/  /'
 }
 
-# Export, then fetch the bundle's branches into refs/remotes/sandbox/* of a clone the user
-# made on the host. Nothing is pushed: the user reviews and pushes from the clone.
-import_bundle() {
-  local usage="usage: sandbox import REPO CLONE [REF...]"
-  local clone="${2:?$usage}" c gd t heads b lb up base remote IFS
+# A clone the user made on the host (outside SANDBOX_DIR and this checkout), as a canonical
+# path in HOST_CLONE. Its git dir is located by hand and checked before any git runs there:
+# host git must never run in a repo the agent controls.
+host_clone() {
+  local clone="$1" c gd t
   [[ "$clone" == /* ]] || clone="$ORIG_PWD/$clone"
   c=$(cd "$clone" 2>/dev/null && pwd -P) || die "Not a directory: $clone"
   if overlaps "$c" "$SANDBOX_DIR" || overlaps "$c" "$ROOT"; then
-    die "$c overlaps $SANDBOX_DIR or $ROOT; import into a clone made on the host."
+    die "$c overlaps $SANDBOX_DIR or $ROOT; use a clone made on the host."
   fi
-  # Check where the clone's git dir really is before running git there.
   if [[ -d "$c/.git" ]]; then gd="$c/.git"
   elif [[ -f "$c/.git" ]]; then
     t=$(sed -n '1s/^gitdir: //p' "$c/.git"); [[ -n "$t" ]] || die "$c/.git has no gitdir: line."
@@ -542,6 +606,15 @@ import_bundle() {
     ! overlaps "$t" "$SANDBOX_DIR" || die "The git dir of $c is inside $SANDBOX_DIR."
   fi
   ! overlaps "$gd" "$SANDBOX_DIR" || die "The git dir of $c is inside $SANDBOX_DIR."
+  HOST_CLONE="$c"
+}
+
+# Export, then fetch the bundle's branches into refs/remotes/sandbox/* of a clone the user
+# made on the host. Nothing is pushed: the user reviews and pushes from the clone.
+import_bundle() {
+  local usage="usage: sandbox import REPO CLONE [REF...]"
+  local c heads b lb up base remote IFS
+  host_clone "${2:?$usage}"; c="$HOST_CLONE"
 
   export_bundle "$1" "${@:3}"
   heads=$(hgit bundle list-heads "$BUNDLE" | awk '$2 ~ /^refs\/heads\// {print substr($2, 12)}')
@@ -574,10 +647,216 @@ import_bundle() {
   echo "Nothing was pushed. Review the full diff (CI config too: pushing may run it) before pushing."
 }
 
+# Bundle a host clone and hand it to the sandbox: the first time `git clone` into
+# /workspace/NAME, later `git fetch` (branches to origin/*, tags) there; the agent's working
+# tree and local branches are never touched. Host git runs only in the host clone (checked by
+# host_clone). The bundle is streamed into the container over stdin, never written into
+# SANDBOX_DIR by the host (the agent could plant a symlink there). Default refs: HEAD, local
+# branches and tags; not --all, which would include refs/stash (uncommitted work) and remotes.
+send_repo() {
+  local usage="usage: sandbox send [--as NAME] CLONE [REF...]" name="" c t out first
+  if [[ "${1:-}" == --as ]]; then name="${2:?$usage}"; shift 2; fi
+  host_clone "${1:?$usage}"; c="$HOST_CLONE"; shift
+  [[ -n "$name" ]] || name="${c##*/}"
+  [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] \
+    || die "Bad name '$name' (letters, digits, . _ -; use --as NAME)."
+  running || die "The sandbox isn't running (sandbox up)."
+  if [[ $# -eq 0 ]]; then
+    set -- --branches --tags
+    ! hgit -C "$c" symbolic-ref -q HEAD >/dev/null || set -- HEAD "$@"
+    first=$(hgit -C "$c" symbolic-ref -q --short HEAD || true)
+  else
+    first="${1#refs/heads/}"
+  fi
+  t=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-send.XXXXXX"); add_cleanup "$t"
+  out=$(hgit -C "$c" bundle create -q "$t/b.bundle" "$@" 2>&1) \
+    || die "git bundle create failed in $c: $(printf '%s' "$out" | sanitize)"
+  echo "Sending $c as /workspace/$name:"
+  hgit bundle list-heads "$t/b.bundle" | awk '{print $2}' | grep -v '^HEAD$' | sanitize | sed 's/^/  /'
+  # In the sandbox, as the agent. The latest bundle stays at ~/.cache/sandbox-send/NAME.bundle
+  # (origin of a repo this created), so `git fetch origin` there also gets the last send.
+  compose exec -T -u agent sandbox bash -c '
+    set -eu
+    name=$1 first=$2 dest=/workspace/$1
+    dir=$HOME/.cache/sandbox-send; mkdir -p "$dir"
+    b=$dir/$name.bundle tmp=$(mktemp "$dir/.in.XXXXXX")
+    cat > "$tmp"; mv -f "$tmp" "$b"
+    if [ -e "$dest" ]; then
+      git -C "$dest" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+        || { echo "$dest exists and is not a git work tree; use --as NAME" >&2; exit 1; }
+      git -C "$dest" fetch -q --tags "$b" "+refs/heads/*:refs/remotes/origin/*"
+      echo "Fetched into $dest: branches as origin/*. Merge or rebase there (nothing was checked out)."
+    else
+      # init + fetch + checkout rather than clone: works without HEAD in the bundle.
+      git init -q "$dest"
+      git -C "$dest" remote add origin "$b"
+      git -C "$dest" fetch -q --tags origin
+      [ -n "$first" ] || first=$(git -C "$dest" for-each-ref --count=1 --format="%(refname:lstrip=3)" refs/remotes/origin/)
+      [ -z "$first" ] || git -C "$dest" checkout -q "$first"
+      echo "Cloned into $dest ($(git -C "$dest" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "nothing checked out"))."
+    fi' _ "$name" "$first" < "$t/b.bundle" \
+    || die "Sending into the sandbox failed."
+}
+
+# --- Colima VM -------------------------------------------------------------------------------
+# The VM mounts only what the containers bind-mount: the workspace and ca/, logs/, state/
+# writable; policy/, proxy/ and the dotfile dirs read-only. Not the checkout itself, so a
+# process that escapes into the VM can't rewrite bin/sandbox or anything else the host runs.
+
+# Colima's config dir: same lookup order as Colima.
+colima_dir() {
+  if [[ -n "${COLIMA_HOME:-}" ]]; then echo "$COLIMA_HOME"
+  elif [[ -d "$HOME/.colima" ]]; then echo "$HOME/.colima"
+  else echo "${XDG_CONFIG_HOME:-$HOME/.config}/colima"; fi
+}
+
+# "PATH<TAB>w|ro" per line. Paths as compose resolves them ($HOME as set, not canonicalized).
+vm_mounts() {
+  printf '%s\tw\n' "$SANDBOX_DIR" "$ROOT/ca" "$ROOT/logs" "$ROOT/state"
+  printf '%s\tro\n' "$ROOT/policy" "$ROOT/proxy" \
+    "$HOME/.config/nvim" "$HOME/.config/tmux" "$HOME/.config/lazygit"
+  # The whole yazi dir (VM mounts are directories); containers still get only YAZI_ENTRIES.
+  [[ ! -d "$HOME/.config/yazi" ]] || printf '%s\tro\n' "$HOME/.config/yazi"
+  [[ ! -f "$MANAGED_SETTINGS" ]] || printf '%s\tro\n' "${MANAGED_SETTINGS%/*}"
+}
+
+yaml_str() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
+
+vm_config() {
+  local p w
+  cat <<EOF
+# Generated by \`sandbox vm start\` (bin/sandbox) on every start; edits are overwritten.
+cpu: ${SANDBOX_VM_CPUS:-6}
+memory: ${SANDBOX_VM_MEMORY:-16}
+disk: ${SANDBOX_VM_DISK:-100}
+arch: host
+runtime: docker
+vmType: vz
+mountType: virtiofs
+mountInotify: false
+rosetta: false
+binfmt: false
+nestedVirtualization: false
+kubernetes:
+  enabled: false
+# Don't switch the global Docker context, forward VM ports to the Mac, forward the SSH agent,
+# or add the VM to ~/.ssh/config.
+autoActivate: false
+portForwarder: none
+forwardAgent: false
+sshConfig: false
+network:
+  address: false
+  mode: shared
+  hostAddresses: false
+  dnsHosts: {}
+# daemon.json: Colima rewrites it on every start, so what the Sysbox installer adds goes here
+# (runtime; bip and pools that don't collide with the networks of the Docker inside).
+docker:
+  runtimes:
+    sysbox-runc:
+      path: /usr/bin/sysbox-runc
+  bip: 172.20.0.1/16
+  default-address-pools:
+    - base: 172.25.0.0/16
+      size: 24
+provision:
+  # "ready": after Docker is up (the installer talks to it). Runs as the VM user (sudo).
+  - mode: ready
+    script: |
+      #!/bin/sh
+      # Sysbox $SYSBOX_VERSION, sha256-verified. Runs on every VM start; installs only if missing.
+      set -eu
+      v=$SYSBOX_VERSION
+      a=\$(dpkg --print-architecture)
+      case "\$a" in
+        amd64) sum=$SYSBOX_SHA256_AMD64 ;;
+        arm64) sum=$SYSBOX_SHA256_ARM64 ;;
+        *) echo "sysbox: unsupported architecture \$a" >&2; exit 1 ;;
+      esac
+      case "\$(dpkg-query -W -f '\${Version}' sysbox-ce 2>/dev/null)" in "\$v"|"\$v".*|"\$v"-*) exit 0 ;; esac
+      d=\$(mktemp -d)
+      curl -fsSL -o "\$d/sysbox.deb" \\
+        "https://github.com/nestybox/sysbox/releases/download/v\$v/sysbox-ce_\${v}.linux_\$a.deb"
+      echo "\$sum  \$d/sysbox.deb" | sha256sum -c -
+      # The installer refuses to run while containers are running.
+      sudo docker ps -q | xargs -r sudo docker stop
+      sudo apt-get update -qq
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "\$d/sysbox.deb"
+      rm -rf "\$d"
+mounts:
+EOF
+  while IFS=$'\t' read -r p w; do
+    printf '  - location: %s\n    writable: %s\n' "$(yaml_str "$p")" "$([[ "$w" == w ]] && echo true || echo false)"
+  done < <(vm_mounts)
+}
+
+vm_running() { colima status --profile "$VM_PROFILE" >/dev/null 2>&1; }
+
+# What the VM actually mounts from the Mac: "PATH<TAB>w|ro" per line, sorted.
+vm_actual_mounts() {
+  colima ssh --profile "$VM_PROFILE" -- findmnt -rn -t virtiofs -o TARGET,OPTIONS </dev/null \
+    | awk '{ m = ($2 ~ /(^|,)rw(,|$)/) ? "w" : "ro"; gsub(/\\x20/, " ", $1); print $1 "\t" m }' | sort
+}
+
+vm_check_mounts() {
+  local want got
+  want=$(vm_mounts | sort); got=$(vm_actual_mounts) || die "Can't list the VM's mounts."
+  [[ "$want" == "$got" ]] && return 0
+  echo "The VM's mounts differ from what this checkout needs:" >&2
+  diff <(echo "$want") <(echo "$got") | sed -n 's/^</  missing: /p; s/^>/  extra:   /p' >&2
+  return 1
+}
+
+vm_cmd() {
+  local sub="${1:-status}" f other
+  case "$sub" in start|stop|status|delete) ;; *) die "usage: sandbox vm [start|stop|status|delete]" ;; esac
+  [[ "$(uname -s)" == Darwin ]] || die "sandbox vm is for macOS (Colima with the vz VM type)."
+  command -v colima >/dev/null || die "Colima isn't installed: brew install colima"
+  case "$sub" in
+    start)
+      if vm_running; then
+        vm_check_mounts || die "Apply with: sandbox down; sandbox vm stop; sandbox vm start"
+        echo "VM $VM_PROFILE is already running."; return 0
+      fi
+      # Two stacks would share logs/, ca/ and state/.
+      other=$(project_dirs "" env -u DOCKER_CONTEXT -u DOCKER_HOST | grep -xF "$ROOT" || true)
+      [[ -z "$other" ]] || die "The stack is running on another Docker daemon (Docker Desktop?). Stop it there first:
+  DOCKER_CONTEXT=$(env -u DOCKER_CONTEXT docker context show) bin/sandbox down"
+      mkdir -p logs ca state "$HOME/.config/nvim" "$HOME/.config/tmux" "$HOME/.config/lazygit"
+      f="$(colima_dir)/$VM_PROFILE/colima.yaml"
+      mkdir -p "${f%/*}"
+      vm_config > "$f.tmp" && mv -f "$f.tmp" "$f"
+      colima start --profile "$VM_PROFILE" --activate=false
+      vm_check_mounts || die "Fix the mounts above, then: sandbox vm stop; sandbox vm start"
+      # The runtime entry in daemon.json comes from the config above; check the install itself.
+      colima ssh --profile "$VM_PROFILE" -- sh -c 'test -x /usr/bin/sysbox-runc && systemctl is-active -q sysbox' </dev/null \
+        || die "Sysbox isn't installed or running in the VM (provision output above). Retry: sandbox vm stop; sandbox vm start"
+      echo "VM $VM_PROFILE is running with Sysbox; bin/sandbox now uses Docker context $VM_CONTEXT."
+      echo "Next: sandbox up   (new Docker daemon: fresh volumes, so log in again with sandbox login)" ;;
+    stop)   colima stop --profile "$VM_PROFILE" ;;
+    status)
+      colima status --profile "$VM_PROFILE" || return 0
+      echo "Host paths the VM mounts:"
+      vm_actual_mounts | sed 's/^/  /'
+      vm_check_mounts && echo "  (as expected)" ;;
+    delete)
+      # colima delete resets the global Docker context to "default"; put the user's back.
+      other=$(env -u DOCKER_CONTEXT -u DOCKER_HOST docker context show 2>/dev/null || true)
+      colima delete --profile "$VM_PROFILE"
+      if [[ -n "$other" && "$other" != "$VM_CONTEXT" ]] && docker context inspect "$other" >/dev/null 2>&1; then
+        docker context use "$other" >/dev/null
+      fi ;;
+  esac
+}
+
 usage() {
   cat <<EOF
 Usage: sandbox <command>
-  up            build (if needed) and start proxy + sandbox
+  up [SERVICE...]
+                build (if needed) and start proxy + sandbox (+ docker with Sysbox); with
+                services, only those (up proxy: rebuild the proxy after editing proxy/*.py,
+                without restarting the sandbox)
   shell         attach to tmux session "main" in the sandbox (starts it if needed)
   exec CMD...   run a command in the sandbox as the agent user
   logs [-f]     audit log summary (-f full JSON)
@@ -588,9 +867,19 @@ Usage: sandbox <command>
                 enforcement; audit log as oracle). --modes also tests log mode and a corrupt
                 mode file by switching modes for a few seconds, then restores the mode
   down          stop everything (volumes / logins kept)
+  vm [start|stop|status|delete]
+                macOS: a dedicated Colima VM ($VM_PROFILE) that mounts only the workspace and
+                what the stack needs, with Sysbox for Docker inside the sandbox. Once it
+                exists, every command uses it (DOCKER_CONTEXT=desktop-linux: Docker Desktop)
   rebuild       rebuild both images from scratch and restart (pinned versions; bump the ARGs
                 in sandbox/Dockerfile to upgrade). After editing proxy/*.py:
-                docker compose up -d --build proxy
+                sandbox up proxy
+
+Getting a repo in (from a clone you own on the host; host git never runs inside \$SANDBOX_DIR):
+  send [--as NAME] CLONE [REF...]
+                bundle CLONE (default: HEAD, local branches, tags; not stashes) and stream it
+                in: first time git clone into /workspace/NAME (NAME = CLONE's dir name), later
+                git fetch there (branches as origin/*; your work in the sandbox is untouched)
 
 Getting commits out (host git never runs inside \$SANDBOX_DIR):
   export REPO [REF...]      git bundle of REFS (default: checked-out branch) -> bundles/
@@ -621,6 +910,12 @@ Credential pinning (Anthropic/OpenAI hosts accept only your own pinned logins):
 Environment:
   SANDBOX_DIR=DIR   workspace (default ~/sandbox); refused if it is or contains ~ or this
                     checkout, or overlaps ~/.ssh, ~/.aws, ~/.config, ~/Library, ...
+  COMPOSE_PROJECT_NAME=NAME   project (default agent-portunus): containers, volumes (logins),
+                    image tags and the Colima VM. A second checkout needs its own; refused if
+                    the name belongs to another checkout
+  SANDBOX_DIND=0    don't start Docker inside the sandbox even when Sysbox is available
+  SANDBOX_VM_CPUS / SANDBOX_VM_MEMORY (GiB) / SANDBOX_VM_DISK (GiB)
+                    applied by vm start (defaults 6 / 16 / 100; the disk can only grow)
   AUDIT_BODIES=1    with up: also log request/response bodies (default: metadata only)
   FLOW_FILE=/logs/flows.mitm   with up: record full flows for "sandbox web". UNREDACTED: tokens,
                     API keys and bodies are written to logs/; delete the file when done
@@ -632,7 +927,7 @@ EOF
 cmd="${1:-help}"; shift || true
 case "$cmd" in help|-h|--help) ;; *) validate_sandbox_dir ;; esac
 case "$cmd" in
-  up)      init; compose up -d --build --wait ;;
+  up)      init; compose up -d --build --wait "$@" ;;
   shell)   running || { init; compose up -d --build --wait; }
            compose exec -u agent -w /workspace sandbox tmux new -A -s main ;;
   exec)    compose exec -u agent -w /workspace sandbox "$@" ;;
@@ -665,10 +960,12 @@ case "$cmd" in
   allow)   allow_host "$@" ;;
   unallow) unallow_host "$@" ;;
   down)    compose down ;;
+  vm)      vm_cmd "$@" ;;
   rebuild) init; compose build --no-cache --pull && compose up -d --wait ;;
   check)   check_repo "$@" && echo "OK: no hooks or risky config found (right now)." ;;
   export)  export_bundle "$@" ;;
   import)  import_bundle "$@" ;;
+  send)    send_repo "$@" ;;
   push)    die "'sandbox push' was removed: host git must not run inside an agent-controlled repo.
 Use: sandbox import REPO CLONE   (fetches into CLONE as sandbox/*; you review and push from CLONE)" ;;
   help|-h|--help) usage ;;

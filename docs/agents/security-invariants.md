@@ -40,7 +40,11 @@ explicitly asked for it.
    only. Build inputs are pinned (base digest, NodeSource key fingerprint + version, Neovim
    sha256, CLI versions); upgrades are explicit ARG bumps.
 8. **Host git never runs inside an agent-controlled repo.** Changes leave the sandbox as a
-   `git bundle` imported into a host-owned clone; `sandbox check` is advisory only.
+   `git bundle` imported into a host-owned clone; `sandbox check` is advisory only. Repos
+   enter the same way (`sandbox send`): host git runs only in the host clone (`host_clone`
+   checks it is outside `$SANDBOX_DIR`), and the bundle is streamed into the container over
+   stdin. The host never writes into `$SANDBOX_DIR` (the agent could plant symlinks there).
+   Default refs exclude `refs/stash` and remotes (no `--all`).
 9. **Credential pinning:** requests to Anthropic/OpenAI hosts (`pins.PINNED_DOMAINS`) may
    carry only credentials whose SHA-256 is pinned (strict: 403, log: `would-deny`), so the
    agent can't use someone else's account to carry data out. Pins are learned only (a) while
@@ -67,5 +71,18 @@ explicitly asked for it.
    0600 in a 0700 dir. `FLOW_FILE` captures are unredacted and opt-in. SSE responses are
    streamed and teed (never buffer a whole LLM stream); WebSocket messages and TCP tunnels
    are logged.
+13. **Docker inside the sandbox** (`docker-compose.dind.yml`): a separate daemon in the
+    `docker` service, which runs only with `runtime: sysbox-runc`. Never `privileged`, and no
+    privileged fallback when Sysbox is missing (then the file isn't used at all). `internal`
+    network only, no `ports`. Bind mounts: `/workspace` and the CA public cert, nothing else
+    (no host Docker socket). API on TLS :2376 with client certs only; the TLS CA key stays in
+    `docker-certs-ca` (this service only), the sandbox gets only `docker-certs-client`
+    read-only. The sandbox itself still has no socket, no caps, nothing new.
+14. **Colima VM** (`sandbox vm`): the VM mounts only `vm_mounts` in `bin/sandbox`: the
+    workspace and `ca/`, `logs/`, `state/` writable, everything else read-only. Never `~`, an
+    ancestor of it, or the checkout root (a VM escape could rewrite `bin/sandbox`, which the
+    host runs). `autoActivate: false` (don't take over the user's Docker context),
+    `portForwarder: none`, no SSH agent forwarding. A new bind mount in compose needs a
+    matching `vm_mounts` entry, or it fails on Colima.
 
 For enforcement changes, verify as described in [testing.md](testing.md).

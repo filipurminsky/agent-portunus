@@ -110,15 +110,20 @@ go.dev                   GET,HEAD       # toolchain lookups (redirects to dl.goo
 dl.google.com            GET,HEAD       # Go toolchain downloads
 
 # ── Docker Hub, pull-only (off by default) ───────────────────────────────────────
-# The sandbox has no Docker daemon; image pulls for `sandbox up` happen on the Mac,
-# outside this proxy. Enable only for daemonless tools (crane, skopeo) or browsing the Hub.
+# Image pulls for `sandbox up` happen on the host, outside this proxy. These rules are for
+# pulls from inside: the sandbox's own Docker daemon (Colima VM + Sysbox, Testcontainers) and
+# daemonless tools (crane, skopeo).
 # Off because anyone can own a Docker Hub namespace, and org owners can export pull usage
 # data (including requested tags), so even GETs can carry data to an attacker.
 # Push (POST/PUT/PATCH /v2/.../blobs/uploads, PUT manifests) is denied by GET-only.
+# To enable: copy the rules below into policy/local.policy (a "[group] off" here can't be
+# switched on from there), e.g. under a "[dockerhub-pull]" header.
 [dockerhub] off
 registry-1.docker.io               GET,HEAD  /v2/**   # manifests and blobs
 auth.docker.io                     GET       /token   # anonymous pull token
-production.cloudflare.docker.com   GET,HEAD           # layer downloads (redirect target)
+# Layer downloads (redirect targets of /v2/.../blobs/): CloudFront today, Cloudflare earlier.
+production.cloudfront.docker.com   GET,HEAD  /registry-v2/docker/registry/v2/blobs/**
+production.cloudflare.docker.com   GET,HEAD  /registry-v2/docker/registry/v2/blobs/**
 hub.docker.com                     GET,HEAD           # website, search
 
 # ── Documentation (read-only, so Claude's WebFetch can read docs) ────────────────

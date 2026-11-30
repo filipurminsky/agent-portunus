@@ -7,7 +7,7 @@ services:
     # registered by proxy/launch.py, not `-s`, so it can't be live-reloaded or unloaded.
     build:
       context: ./proxy
-    image: agent-portunus-proxy:latest
+    image: ${COMPOSE_PROJECT_NAME:-agent-portunus}-proxy:latest   # bin/sandbox sets the name
     command:
       - --listen-host=0.0.0.0
       - --listen-port=8080
@@ -59,7 +59,7 @@ services:
         USER_GID: ${USER_GID:-1000}
         GIT_NAME: ${GIT_NAME:-Sandbox Agent}
         GIT_EMAIL: ${GIT_EMAIL:-agent@sandbox.local}
-    image: agent-portunus:latest
+    image: ${COMPOSE_PROJECT_NAME:-agent-portunus}:latest
     hostname: sandbox
     depends_on:
       proxy:

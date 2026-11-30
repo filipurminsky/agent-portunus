@@ -2,7 +2,7 @@
 
 A guarded harbour for AI coding agents. Docker sandbox for running Claude Code and Codex with
 access only to `~/sandbox`. Its only way out is an inspecting proxy with an allowlist, an
-audit log, credential pinning and bundle-only git.
+audit log, credential pinning and bundle-only git (`sandbox send` in, `sandbox import` out).
 
 *Portunus was the Roman god of keys, doors and harbours: what came in or left port passed
 him.*
@@ -16,10 +16,11 @@ flowchart LR
     log[("logs/http-audit.jsonl")]
   end
 
-  subgraph vm["Docker Desktop VM"]
+  subgraph vm["Linux VM: Colima or Docker Desktop"]
     subgraph internal["internal network: no route outside"]
       sb["sandbox<br/>Ubuntu 24.04<br/>claude / codex"]
       px["proxy<br/>mitmproxy<br/>TLS inspection + policy"]
+      dk["docker (Colima only)<br/>Sysbox daemon for<br/>Testcontainers"]
     end
   end
 
@@ -28,6 +29,8 @@ flowchart LR
   ws -- "read-write, /workspace" --> sb
   dot -- "read-only" --> sb
   sb -- "HTTP(S) via proxy only" --> px
+  sb -.->|"Docker API (TLS)"| dk
+  dk -.->|"image pulls"| px
   pol -- "rules, mode, pins" --> px
   px -- "egress network,<br/>policy-checked" --> inet
   px -- "every request" --> log
@@ -38,22 +41,31 @@ flowchart LR
 ```sh
 ln -s ~/git/agent-portunus/bin/sandbox ~/.local/bin/sandbox   # optional
 
+sandbox vm start  # macOS, optional but recommended: dedicated Colima VM (see Colima VM below)
 sandbox up        # build + start (first run generates the proxy CA)
 sandbox shell     # tmux session "main" in /workspace
+sandbox send ~/git/repo          # copy a host clone into /workspace/repo (again = fetch updates)
+sandbox import repo ~/git/repo   # bring the agent's commits back out to that clone
 sandbox logs      # live one-line-per-request summary   (sandbox logs -f = full JSON)
 sandbox down      # stop; logins and nvim plugins persist in volumes
 sandbox rebuild   # rebuild both images from scratch (same pinned versions)
 ```
 
-Versions are pinned in `sandbox/Dockerfile` (Ubuntu digest, Node, Neovim + sha256, Claude Code,
-Codex). To upgrade, bump the ARGs there (lookup commands are in the comments), then
-`sandbox rebuild`. After editing `proxy/*.py`: `docker compose up -d --build proxy`.
+Versions are pinned: `sandbox/Dockerfile` (Ubuntu digest, Node, Neovim + sha256, Claude Code,
+Codex, the Docker CLI image digest), `proxy/Dockerfile` (mitmproxy digest),
+`docker-compose.dind.yml` (Docker daemon image digest) and `bin/sandbox` (Sysbox version +
+sha256). To upgrade, bump them (lookup commands are in the comments), then `sandbox rebuild`.
+After editing `proxy/*.py`: `sandbox up proxy` (rebuilds and restarts only the proxy).
 
-First login (once; stored in Docker volumes, not in your host `~/.claude` / `~/.codex`):
+First login (once per Docker daemon; stored in Docker volumes, not in your host `~/.claude` /
+`~/.codex`). Open a login window first, or the new tokens get 403 "credential not pinned"
+(see [Credential pinning](#credential-pinning-your-accounts-only)):
 
 ```sh
-claude                    # /login → company SSO; open the URL on the host, paste the code back
-codex login --device-auth # personal projects
+sandbox login             # host: 5-minute window in which logins are pinned
+claude                    # sandbox: /login → company SSO; open the URL on the host, paste the code back
+codex login --device-auth # sandbox: personal projects
+sandbox login close       # host: as soon as you're done
 ```
 
 Inside the sandbox, the point is that you can let agents act more freely:
@@ -88,7 +100,9 @@ Inside the sandbox, the point is that you can let agents act more freely:
 - The proxy runs non-root on a read-only filesystem with its addon baked into the image. If
   the addon fails to load, the proxy exits instead of forwarding; its healthcheck passes only
   when a request to a private address is actually refused.
-- No SSH keys or git credentials: commits work, push does not (see *Getting commits out*).
+- No SSH keys or git credentials: commits work, push does not. Repos go in with
+  `sandbox send` and commits come out with `sandbox import`, both as git bundles; host git
+  never runs inside `~/sandbox` (see *Starting work on a repo* and *Getting commits out*).
 - If `/Library/Application Support/ClaudeCode/managed-settings.json` exists on the host
   (company policy), it is mounted into the sandbox so the same Claude Code policy applies.
 
@@ -128,7 +142,7 @@ The policy is read-only (GET/HEAD) everywhere except where a write is unavoidabl
 | go (**off**) | Go module proxy, checksum DB, toolchains, pkg.go.dev | off because a GET for `proxy.golang.org/evil.com/<data>/@v/list` makes Google fetch an attacker's origin; use vendored modules or `GOPROXY=direct` via github |
 | docs | ~55 first-party documentation sites (languages, frameworks, databases, tools), GET only (for Claude's WebFetch) | user-content hosts like `*.readthedocs.io`, `*.github.io` |
 | docs-cloud | AWS, GCP, Azure, Kubernetes, Helm, Terraform docs, GET only | cloud APIs (`*.amazonaws.com` etc.) |
-| dockerhub (**off**) | image pulls for daemonless tools (crane, skopeo), hub.docker.com | push; off because anyone can own a namespace and read its pull reports |
+| dockerhub (**off**) | image pulls from inside: the sandbox's Docker daemon (Colima), crane, skopeo; hub.docker.com | push; off because anyone can own a namespace and read its pull reports; to enable, copy its rules into `policy/local.policy` ([Docker inside the sandbox](#docker-inside-the-sandbox-testcontainers)) |
 | connectors (**off**) | `mcp-proxy.anthropic.com`: your claude.ai connectors (Drive, Gmail, Slack, ...) | off because Anthropic's servers deliver connector writes outside this proxy; to use them, add `mcp-proxy.anthropic.com *` to `policy/local.policy` |
 | *your own* (`policy/local.policy`) | your company's domains, anything added with `sandbox allow`; gitignored, never committed | hosts on private IPs (still blocked by the non-public-address rule) |
 
@@ -144,13 +158,14 @@ example.com              GET,HEAD
 
 Editing either file: changes apply live. A file with errors is ignored, its last good
 version stays active, and a `policy_error` record is logged. `[group] off` only switches off
-groups in the same file; to drop a shipped group, edit `strict.policy`.
+groups in the same file: to drop a shipped group, edit `strict.policy`; to use a shipped group
+that is off, copy its rules into `local.policy`.
 
 ```sh
 sandbox policy-check                                          # validate, rules per group
 sandbox policy-test POST https://github.com/o/r/git-receive-pack   # DENY + reason
 sandbox policy-report [N]       # blocked / would-be-blocked, grouped, optionally last N log lines
-sandbox policy-selftest         # unit tests of the policy engine
+sandbox policy-selftest         # policy engine + credential-pinning tests, in the proxy
 ```
 
 When the agent hits a site that isn't listed (e.g. a WebFetch of a search result):
@@ -224,17 +239,18 @@ Codex's WebSocket messages. A model request whose body isn't inspectable JSON is
 ## Verifying the setup
 
 ```sh
-sandbox selftest            # ~5 s, doesn't change the mode
+sandbox selftest            # a few seconds, doesn't change the mode
 sandbox selftest --modes    # also log mode + corrupt mode file; switches modes briefly
 ```
 
 `selftest` checks the running stack end to end: containers built from the current code,
 the sandbox on the internal network only with no route, DNS or direct connection out,
-capabilities/mounts/limits, owner-only `logs/` and `ca/`, and then real requests from inside
-the sandbox. Each refusal must appear in the audit log with the expected reason (not in the
+capabilities/mounts/limits, owner-only `logs/`, `ca/` and `state/`, on Colima the host paths
+the VM mounts and the `docker` service's isolation (Sysbox, network, mounts, TLS), and then
+real requests from inside the sandbox. Each refusal must appear in the audit log with the expected reason (not in the
 policy, method, plain http, IP literal, port, domain fronting, non-public address). Run it
-after any change to `docker-compose.yml`, `sandbox/`, `proxy/` or the policy, and after
-Docker upgrades. `--modes` switches to strict, log and an invalid mode for a few seconds
+after any change to `docker-compose*.yml`, `sandbox/`, `proxy/`, `bin/sandbox` or the policy,
+and after Docker or Colima upgrades. `--modes` switches to strict, log and an invalid mode for a few seconds
 each and restores the original mode (also on Ctrl-C); in the log phase any public host is
 reachable and in the strict phase open WebSockets are cut, so don't run it mid-task.
 
@@ -260,8 +276,8 @@ Full-fidelity capture (large: hundreds of MB from one plugin install) is opt-in:
 `FLOW_FILE=+/logs/flows.mitm sandbox up`, then browse with `sandbox web`. **This file is
 unredacted**: it contains OAuth and API tokens. Delete it when done.
 
-`logs/` and `ca/` are kept at 0700 and their files at 0600 (except the public CA cert), and
-both are gitignored. The proxy rotates the log at 100 MB and keeps 5 old files
+`logs/`, `ca/` and `state/` are kept at 0700 and their files at 0600 (except the public CA
+cert), and all three are gitignored. The proxy rotates the log at 100 MB and keeps 5 old files
 (`http-audit.jsonl.1` is the newest). Change this with `AUDIT_ROTATE_MB` and `AUDIT_KEEP` in
 `docker-compose.yml`. `sandbox logs`, `denied` and `policy-report` read only the current file.
 
@@ -276,12 +292,13 @@ outside `~/sandbox`. Code moves between the two as git bundles, which are plain 
 | edit, build, test, run claude / codex | sandbox (`sandbox shell`) | in `/workspace` = `~/sandbox` |
 | `git commit`, branch, rebase, `lazygit` | sandbox | authored with your host `user.name` / `user.email` |
 | clone / fetch a **public** GitHub repo | sandbox | HTTPS, read-only |
-| clone / fetch a **private** repo | host, then bundle into the sandbox | the sandbox has no git credentials |
+| clone / fetch a **private** repo | host, then `sandbox send` | the sandbox has no git credentials |
 | `git push` | host clone, after `sandbox import` | push is blocked from the sandbox |
 | `gh pr create`, reviews, CI status | host clone | `gh` isn't in the sandbox; `api.github.com` is read-only |
 | `npm` / `pip` / `cargo` installs | sandbox | registries are allowed read-only |
 | apt packages, other system tools | `sandbox/Dockerfile`, then `sandbox rebuild` | no root in the sandbox; Ubuntu mirrors aren't allowed |
 | databases and other services | a container on the `internal` network | see [Databases and services](#databases-and-services) |
+| `docker`, Testcontainers | sandbox, Colima VM only | the sandbox's own Sysbox daemon; see [Docker inside the sandbox](#docker-inside-the-sandbox-testcontainers) |
 
 Never run git, `gh`, or an IDE that runs git or tasks on its own (VS Code, JetBrains) on the host
 inside `~/sandbox`, and don't point host agents at it either: the agent controls those repos
@@ -295,27 +312,30 @@ Public repo, entirely inside the sandbox:
 git clone https://github.com/owner/repo.git /workspace/repo
 ```
 
-Private repo: clone on the host with your credentials, then hand the sandbox a bundle.
-Host git only *writes a file* into `~/sandbox`; it never runs inside it.
+Private repo: clone on the host with your credentials, then `sandbox send` it. Host git runs
+only in your clone; the bundle is streamed into the container, and git inside the sandbox
+clones from it.
 
 ```sh
 # host
 git clone git@github.com:org/repo.git ~/git/repo
-git -C ~/git/repo bundle create ~/sandbox/repo.bundle --all
-
-# sandbox
-git clone /workspace/repo.bundle /workspace/repo     # origin = the bundle file
+sandbox send ~/git/repo                 # -> /workspace/repo, current branch checked out
 ```
 
-To pull upstream changes into the sandbox later:
+What goes in: `HEAD`, local branches and tags. Not stashes (they can hold uncommitted work)
+and not remote-tracking branches; to send only some, name them: `sandbox send ~/git/repo main
+feature`. `--as NAME` picks another directory name under `/workspace`.
+
+To pull upstream changes into the sandbox later, send again. It only fetches: branches land
+as `origin/*`, and the sandbox's working tree and local branches are untouched:
 
 ```sh
 # host
 git -C ~/git/repo pull --ff-only
-git -C ~/git/repo bundle create ~/sandbox/repo.bundle --all
+sandbox send ~/git/repo
 
 # sandbox
-cd /workspace/repo && git fetch origin && git rebase origin/main
+cd /workspace/repo && git rebase origin/main
 ```
 
 ### Commit, push, open a pull request
@@ -344,8 +364,10 @@ What the sandbox can reach:
 - **No:** a database on your Mac (`localhost` / `host.docker.internal`), containers of other
   compose projects, LAN / VPN hosts, cloud databases. The sandbox has no route out, and the
   proxy refuses non-public addresses in every mode and raw TCP in strict mode.
-- **No Docker:** there is no Docker socket in the sandbox, so `docker run` and Testcontainers
-  don't work.
+- **No host Docker:** there is no Docker socket in the sandbox. With the Colima VM, the
+  agent gets its own isolated daemon instead (see [Docker inside the
+  sandbox](#docker-inside-the-sandbox-testcontainers)); on Docker Desktop, `docker run` and
+  Testcontainers don't work.
 
 So run the database as a service of this project, on `internal` only. Add it to
 `docker-compose.yml`:
@@ -372,7 +394,8 @@ Rules for such services:
   service, e.g. Postgres `COPY ... TO PROGRAM`.
 - **No host bind mounts:** use named volumes, so the agent can't reach host files through the
   service.
-- **No `ports:`:** published ports only let your Mac in, and that's not needed for the agent.
+- **No `ports:`:** published ports only let your Mac in (on Docker Desktop; on Colima they
+  don't even reach it), and that's not needed for the agent.
 - **HTTP services** (Elasticsearch, MinIO, LocalStack...): HTTP clients send everything to
   the proxy because `HTTP_PROXY` is set, and the proxy refuses private addresses. Add the
   service name to `NO_PROXY` and `no_proxy`, in the sandbox `environment:` or per command:
@@ -381,12 +404,57 @@ Rules for such services:
 - **Verify:** run `sandbox selftest` afterwards. It still checks that the sandbox is on the
   internal network only.
 
-Data: dump on the host (`pg_dump`), put the file in `~/sandbox`, restore it from the sandbox.
+Data: stream a dump from the host into the sandbox, where the file is written by the
+container: `pg_dump ... | sandbox exec sh -c 'cat > /workspace/dump.sql'`, then restore it from
+the sandbox. Don't write dumps into `~/sandbox` from the host (`pg_dump > ~/sandbox/...`): the
+agent could have planted that file name as a symlink to one of your files.
 Use test or anonymized data. Whatever is in the database can end up in the agent's context
 and be sent to the model API.
 
 Lighter options that need no compose change: SQLite, or database packages from npm / pip
 that bundle their own server binary (e.g. `embedded-postgres`).
+
+### Docker inside the sandbox (Testcontainers)
+
+With the [Colima VM](#colima-vm-recommended-on-macos), `sandbox up` also starts a `docker`
+service: a Docker daemon for the agent, run under [Sysbox](https://github.com/nestybox/sysbox)
+instead of `--privileged`. In the sandbox, `docker`, `docker compose` and Testcontainers work
+as usual (`DOCKER_HOST=tcp://docker:2376`, TLS client certs are set up).
+
+- **Isolation:** Sysbox runs the daemon in a user namespace, so even a `--privileged`
+  container the agent starts is unprivileged in the VM. The daemon sees `/workspace` (same
+  path as in the sandbox, so `-v /workspace/...` works) and the proxy's public CA cert,
+  nothing else from your Mac. Its
+  containers are on its own networks behind `internal`: no way out, no published ports to
+  your Mac.
+- **Reaching containers:** published ports are on `docker`, e.g. `docker run -p 5432:5432 ...`
+  then `postgres://...@docker:5432`. Testcontainers figures this out from `DOCKER_HOST`.
+  `docker` is in `NO_PROXY`.
+- **Image pulls go through the proxy** and its policy. The shipped `[dockerhub]` group is
+  off: anyone can own a Docker Hub namespace and read its pull reports, so pulls (and the
+  requested tags) can carry data out. Either pull in `log` mode, or turn on pull-only access
+  by copying the group's rules from `policy/strict.policy` into `policy/local.policy` (a
+  shipped `off` can't be switched on from there):
+
+  ```
+  [dockerhub-pull]
+  registry-1.docker.io               GET,HEAD  /v2/**
+  auth.docker.io                     GET       /token
+  production.cloudfront.docker.com   GET,HEAD  /registry-v2/docker/registry/v2/blobs/**
+  production.cloudflare.docker.com   GET,HEAD  /registry-v2/docker/registry/v2/blobs/**
+  ```
+
+  Pushes stay denied (GET/HEAD only). The proxy picks the change up live. Testcontainers also
+  pulls `testcontainers/ryuk`. Pulled images are cached in the `docker-data` volume.
+- **No internet inside those containers:** `docker build` steps that download things
+  (`RUN apt-get ...`) fail. Prefer stock images (pulls work). For your own images, build them
+  outside the sandbox **only from a Dockerfile you wrote or reviewed**, then stream them in:
+  `docker save IMAGE | sandbox exec docker load` (not `docker save -o ~/sandbox/...`: the
+  agent could have planted that path as a symlink to one of your files). Never build a
+  Dockerfile the agent wrote or changed on the host: its `RUN` steps would get unfiltered
+  internet, outside the proxy.
+- `SANDBOX_DIND=0 sandbox up` starts without it. Without Sysbox (Docker Desktop, Linux without
+  Sysbox) the service isn't started at all; there is no privileged fallback.
 
 ### Dev servers
 
@@ -398,21 +466,69 @@ doesn't have.
 ## Getting commits out
 
 Host git never runs inside `$SANDBOX_DIR`: an agent can plant hooks or config there
-(`core.fsmonitor`, `remote.*.receivepack`, filters...) that would run on your Mac. Instead, the
-commits leave the sandbox as a `git bundle`, which is pure data:
+(`core.fsmonitor`, `remote.*.receivepack`, filters...) that would run on your Mac. Instead,
+repos and commits cross as `git bundle`s, which are pure data, in both directions:
 
 ```sh
-sandbox import myrepo ~/git/myrepo        # bundle the checked-out branch, fetch into a host clone
-sandbox import myrepo ~/git/myrepo main feature   # specific branches
-sandbox export myrepo [REF...]            # only write and verify the bundle (bundles/)
+sandbox send ~/git/myrepo                 # in: host clone -> /workspace/myrepo (again = fetch)
+sandbox send ~/git/myrepo main feature    # in: only these branches
+sandbox send --as other ~/git/myrepo      # in: as /workspace/other
+
+sandbox import myrepo ~/git/myrepo        # out: bundle the checked-out branch, fetch into a host clone
+sandbox import myrepo ~/git/myrepo main feature   # out: specific branches
+sandbox export myrepo [REF...]            # out: only write and verify the bundle (bundles/)
 sandbox check myrepo                      # advisory scan for hooks/config
 ```
+
+`send` runs `git bundle create` in your host clone (refused if the clone is inside
+`$SANDBOX_DIR`) and streams the bundle into the container; git in the sandbox clones or
+fetches from it. Default refs: `HEAD`, local branches and tags, never stashes. Details in
+[Starting work on a repo](#starting-work-on-a-repo).
 
 `import` runs `git bundle create` in the container, streams the bundle to `bundles/`,
 verifies it, and fetches it into `refs/remotes/sandbox/*` of a clone you own outside
 `$SANDBOX_DIR`. It runs fsck, with hooks, fsmonitor and remote transports disabled. It shows
 the new commits and prints the `review:` and `push:` commands. It never pushes; you push from
 the clone with its own remote and credentials.
+
+## Colima VM (recommended on macOS)
+
+`sandbox vm start` creates a dedicated [Colima](https://github.com/abiosoft/colima) VM (profile
+`agent-portunus`, Apple Virtualization + virtiofs) for this stack, and from then on every
+`sandbox` command uses it. Your other Docker work stays where it is: the VM doesn't switch your
+global Docker context.
+
+```sh
+brew install colima
+sandbox down                 # if the stack is running on Docker Desktop
+sandbox vm start             # creates the VM, installs Sysbox (pinned, sha256-checked)
+sandbox up                   # new daemon = new volumes: log in again, inside a `sandbox login` window
+sandbox vm status            # what the VM mounts from your Mac
+```
+
+Why it is stricter than Docker Desktop:
+
+- **The VM itself sees only what the stack mounts:** `~/sandbox` (or your `SANDBOX_DIR`) and
+  this checkout's `ca/`, `logs/`, `state/` read-write; `policy/`, `proxy/` and your nvim, tmux,
+  lazygit, yazi config dirs read-only; the managed-settings dir if present. Not your home
+  folder, not the rest of this checkout (so an escape into the VM can't rewrite
+  `bin/sandbox`). Docker Desktop's file sharing only limits what containers can mount. One
+  gap: VM mounts are whole directories, so the VM sees all of `~/.config/yazi` (including
+  `vfs.toml`), though containers still get only the allowlisted entries.
+- **Docker inside the sandbox** without `--privileged`, through Sysbox (above). Docker Desktop
+  doesn't offer Sysbox without Docker Business.
+- No port forwarding from the VM to your Mac, no SSH agent forwarding, nothing added to
+  `~/.ssh/config`.
+
+Notes:
+- The VM profile is named after the compose project (`COMPOSE_PROJECT_NAME`, default
+  `agent-portunus`), so a second checkout with its own project name gets its own VM.
+- `SANDBOX_VM_CPUS`, `SANDBOX_VM_MEMORY`, `SANDBOX_VM_DISK` (defaults 6, 16 GiB, 100 GiB) are
+  applied by `sandbox vm start`.
+- Changing `SANDBOX_DIR` means different mounts: `sandbox down; sandbox vm stop; sandbox vm
+  start`. `vm start` and `selftest` compare the VM's actual mounts with what's needed.
+- To use Docker Desktop again for one command: `DOCKER_CONTEXT=desktop-linux sandbox ...`; for
+  good: `sandbox vm delete` (deletes the VM and its volumes).
 
 ## Recommended Docker Desktop settings
 
@@ -422,7 +538,8 @@ file (yours, or one an agent talked you into) could mount your whole home folder
 Settings → Resources → File sharing to what this project mounts:
 
 - `~/sandbox` (or your `SANDBOX_DIR`)
-- this checkout (`ca/`, `policy/`, `logs/`, `state/` and the build contexts)
+- this checkout's `ca/`, `policy/`, `logs/`, `state/` and `proxy/` (build contexts are sent by
+  the Docker client and need no sharing)
 - `~/.config/nvim`, `~/.config/tmux`, `~/.config/lazygit`, `~/.config/yazi`
 - `/Library/Application Support/ClaudeCode`, only if your company installs managed settings
 
@@ -439,16 +556,21 @@ Desktop for Mac without Docker Business (Enhanced Container Isolation).
 ## Caveats
 
 1. **Host git is the escape hatch.** Don't run host git, or open host IDEs that run
-   git/tasks automatically, inside `$SANDBOX_DIR`; use `sandbox import`. `sandbox check` is
+   git/tasks automatically, inside `$SANDBOX_DIR`; use `sandbox send` and `sandbox import`. `sandbox check` is
    advisory: the agent can change the repo right after it runs. Review imported commits,
    including CI config, before pushing.
 2. Anything inside the sandbox is readable by the agent, including the Claude/Codex tokens in
    the volumes. Company and personal logins share one sandbox. If you need them separated, run
-   a second copy of this checkout (separate volumes) with a different `SANDBOX_DIR`.
+   a second copy of this checkout with its own `COMPOSE_PROJECT_NAME` and `SANDBOX_DIR`, e.g.
+   `COMPOSE_PROJECT_NAME=agent-portunus-personal SANDBOX_DIR=~/sandbox-personal sandbox up`
+   (set both every time, e.g. in a shell alias). The project name keeps containers, volumes
+   and image tags apart, and on Colima gives the copy its own VM (`sandbox vm start` with the
+   same variables). `bin/sandbox` refuses to run when the project name already belongs to
+   another checkout.
 3. In `log` mode, exfiltration to public hosts is detectable after the fact, not prevented.
    In `strict` mode, the channels left are the ones that must accept data: the model APIs
-   (`api.anthropic.com`, `chatgpt.com/backend-api`, `api.openai.com`), and connectors if you
-   turn them back on. Credential pinning keeps that data in *your* accounts, and the model API
+   (`api.anthropic.com`, `chatgpt.com/backend-api`, `api.openai.com`), and connectors or
+   Docker Hub pulls if you turn them on. Credential pinning keeps that data in *your* accounts, and the model API
    guard refuses the known features that make a provider fetch a URL. What remains: the guard
    is a list of known features, so a provider feature it doesn't know could still fetch a URL;
    OpenAI hosts still allow writes on every path until Codex's endpoints are known; and
@@ -458,8 +580,8 @@ Desktop for Mac without Docker Business (Enhanced Container Isolation).
 4. Claude's WebSearch and Codex's web search run on the providers' servers, outside the proxy.
 5. Tools that pin certificates or ignore proxy env vars will fail (visibly, as `tls_failed`
    records) rather than bypass the log.
-6. Company device monitoring still sees this traffic: Docker Desktop's traffic goes out through
-   the Mac's network.
+6. Company device monitoring still sees this traffic: Docker Desktop's (and Colima's) traffic
+   goes out through the Mac's network.
 
 ## License
 

@@ -1,11 +1,13 @@
 # Testing and Verification
 
-## Fast checks (no containers needed)
+## Fast checks (no stack needed)
 
 ```sh
 python3 proxy/test_policy.py          # policy engine + shipped-policy expectations
 bash -n bin/sandbox                   # wrapper syntax
 shellcheck -S warning bin/sandbox bin/selftest.sh sandbox/entrypoint.sh sandbox/sync-dotfiles
+python3 proxy/policy.py --check policy/strict.policy   # no Docker at all
+# These two run the proxy's Python in a container: they need a Docker daemon (Colima: VM up)
 bin/sandbox policy-check              # validate strict.policy + local.policy (rules per group, errors)
 bin/sandbox policy-test POST https://github.com/o/r/git-receive-pack   # expect DENY
 ```
@@ -25,10 +27,25 @@ bin/sandbox exec curl -s https://host.docker.internal    # refused in every mode
 bin/sandbox denied 200                # what was refused
 ```
 
+## Colima VM and Docker inside the sandbox
+
+```sh
+bin/sandbox vm start                  # checks the VM's real mounts + that Sysbox is running
+bin/sandbox vm status                 # host paths the VM mounts (read from inside the VM)
+bin/sandbox selftest                  # adds Colima VM mount checks and docker (Sysbox) checks
+bin/sandbox exec docker run --rm alpine wget -T 4 -qO- http://1.1.1.1   # must fail: no egress
+```
+
+Pulls need the registry allowed (log mode, or `sandbox allow` in `local.policy`). To test
+changes without touching a running stack, copy the checkout and change `VM_PROFILE` in the
+copy's `bin/sandbox`, so it gets its own VM. CI has no Sysbox: there the `docker` service
+isn't started and its checks are skipped.
+
 ## Applying changes
 
-- After changing anything in `proxy/`, rebuild the proxy image: `docker compose up -d --build
-  proxy` (a plain restart does not pick up code; the addon is baked into the image).
+- After changing anything in `proxy/`, rebuild the proxy image: `bin/sandbox up proxy` (a
+  plain restart does not pick up code; the addon is baked into the image). Not a bare
+  `docker compose`: it would miss the Colima context and the Sysbox overlay.
 - After changing `sandbox/Dockerfile`, use `bin/sandbox rebuild`.
 
 ## Enforcement changes

@@ -50,8 +50,9 @@ st_log() {
   fi
 }
 
-st_set_mode() {
-  lock_policy; write_mode "$1"; unlock_policy
+st_set_mode() {   # caller holds the policy lock
+  [[ -n "$HAVE_LOCK" ]] || die "selftest: st_set_mode without the policy lock"
+  write_mode "$1"
   sleep 1   # Docker Desktop bind mounts can lag a moment behind host writes
 }
 
@@ -131,7 +132,7 @@ for f in sorted(glob.glob("/addon/*.py")):
   st_is "sandbox: writable bind mounts" "$got" /workspace
   got=$(jq -r '[.[0].Mounts[] | select(.Type == "bind" and (.RW | not)) | .Destination
                | select((IN("/run/mitm-ca.pem", "/host-config/nvim", "/host-config/tmux",
-                            "/host-config/lazygit", "/etc/claude-code/managed-settings.json")
+                            "/host-config/lazygit/config.yml", "/etc/claude-code/managed-settings.json")
                          or test("^/host-config/yazi/(yazi\\.toml|keymap\\.toml|theme\\.toml|init\\.lua|package\\.toml|plugins|flavors)$"))
                         | not)] | join(",")' <<<"$sj")
   st_is "sandbox: no unexpected read-only bind mounts" "$got" ""
@@ -352,10 +353,14 @@ selftest() {
   touch logs/http-audit.jsonl
   ST_LOG0=$(wc -l < logs/http-audit.jsonl | tr -d ' ')
   ST_RUN="$(date +%s)-$$"
-  orig=$(current_mode); orig=${orig%% *}
 
   st_hardening; echo
   if [[ -n "$modes" ]]; then
+    # The policy lock is held from reading the original mode until it is restored (cleanup()
+    # restores, then unlocks, on interruption too), so a concurrent `sandbox mode strict`
+    # waits instead of being silently overwritten by the restore.
+    lock_policy
+    orig=$(current_mode); orig=${orig%% *}
     # shellcheck disable=SC2034  # read by bin/sandbox's cleanup() (EXIT trap): restores the mode
     RESTORE_MODE="$orig"
     st_set_mode strict; st_strict; echo
@@ -364,13 +369,17 @@ selftest() {
     st_set_mode "$orig"
     # shellcheck disable=SC2034  # see above
     RESTORE_MODE=""
+    unlock_policy
     echo "egress mode restored: $orig"
-  elif [[ "$orig" == strict ]]; then
-    st_strict
-    echo "  (log-mode and fail-closed checks: sandbox selftest --modes)"
   else
-    st_logmode
-    echo "  (strict-mode checks: sandbox selftest --modes, or switch to strict first)"
+    orig=$(current_mode); orig=${orig%% *}
+    if [[ "$orig" == strict ]]; then
+      st_strict
+      echo "  (log-mode and fail-closed checks: sandbox selftest --modes)"
+    else
+      st_logmode
+      echo "  (strict-mode checks: sandbox selftest --modes, or switch to strict first)"
+    fi
   fi
 
   echo

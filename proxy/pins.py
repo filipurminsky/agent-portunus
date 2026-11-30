@@ -63,8 +63,6 @@ LINEAGE_GRANTS = {
 # Body keys allowed next to the grant's credential although redact.is_sensitive() matches
 # them, because they never carry a credential (Codex: requested_token=openai-api-key).
 LINEAGE_NONCREDENTIAL_KEYS = frozenset({"requested_token"})
-# Response keys holding credentials besides redact.is_sensitive() ones.
-EXTRA_TOKEN_KEYS = frozenset({"raw_key"})
 # Body/query values shorter than this are not credentials (e.g. requested_token=openai-api-key).
 MIN_LEN = 20
 # Cookies that authenticate a browser session on claude.ai / chatgpt.com.
@@ -234,7 +232,7 @@ def token_values(body: bytes | None) -> list[str]:
         return []
     return [v for k, v in obj.items()
             if isinstance(v, str) and len(v) >= MIN_LEN
-            and (redact.is_sensitive(str(k)) or str(k).lower() in EXTRA_TOKEN_KEYS)]
+            and redact.is_sensitive(str(k))]   # same classification as the log redactor
 
 
 class LoginWindow:
@@ -317,6 +315,10 @@ class PinStore:
         with self._lock:
             m = self.pins.get(h)
             if m is None:
+                return False
+            if float(m.get("last", 0) or 0) < now - TTL_DAYS * 86400:
+                del self.pins[h]      # expired: never revived by use, dropped from disk too
+                self._save()
                 return False
             if now - float(m.get("last", 0) or 0) >= TOUCH_EVERY:
                 m["last"] = int(now)

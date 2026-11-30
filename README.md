@@ -81,7 +81,8 @@ Inside the sandbox, the point is that you can let agents act more freely:
 - nvim, tmux, lazygit and yazi config are mounted read-only and copied into the container's
   home on start (`sync-dotfiles` re-copies). Plugin data lives in the `nvim-data` volume.
   yazi gets only `yazi.toml keymap.toml theme.toml init.lua package.toml plugins/ flavors/`
-  (not `vfs.toml`: it names remote hosts and SSH keys). Your delta/diff git settings are
+  (not `vfs.toml`: it names remote hosts and SSH keys); lazygit gets only `config.yml` (not
+  `state.yml`: it lists your host repo paths). Your delta/diff git settings are
   baked into the image; `~/.gitconfig` itself is not copied. Office and video previews in
   yazi stay empty (libreoffice/ffmpeg aren't installed).
 - The sandbox container has no network route except the proxy; DNS for external names
@@ -114,8 +115,8 @@ sandbox mode log             # switch live: no restart, tmux/agent sessions keep
 sandbox mode strict
 ```
 
-`policy/mode` must say exactly `log` for log mode. Missing, empty, unreadable or anything
-else means strict, and `sandbox mode` reads it with the proxy's own parser. Switching to strict
+`policy/mode` must say exactly `log` (lowercase, optionally one trailing newline) for log
+mode. Missing, empty, unreadable or anything else (`LOG`, ` log `) means strict, and `sandbox mode` reads it with the proxy's own parser. Switching to strict
 also applies to connections that are already open: WebSocket messages are re-checked and
 dropped, raw TCP tunnels stop carrying data.
 
@@ -453,7 +454,8 @@ as usual (`DOCKER_HOST=tcp://docker:2376`, TLS client certs are set up).
   agent could have planted that path as a symlink to one of your files). Never build a
   Dockerfile the agent wrote or changed on the host: its `RUN` steps would get unfiltered
   internet, outside the proxy.
-- `SANDBOX_DIND=0 sandbox up` starts without it. Without Sysbox (Docker Desktop, Linux without
+- `SANDBOX_DIND=0 sandbox up` starts without it (and removes a `docker` service left from an
+  earlier start; `sandbox down` removes it too). Without Sysbox (Docker Desktop, Linux without
   Sysbox) the service isn't started at all; there is no privileged fallback.
 
 ### Dev servers
@@ -566,7 +568,10 @@ Desktop for Mac without Docker Business (Enhanced Container Isolation).
    (set both every time, e.g. in a shell alias). The project name keeps containers, volumes
    and image tags apart, and on Colima gives the copy its own VM (`sandbox vm start` with the
    same variables). `bin/sandbox` refuses to run when the project name already belongs to
-   another checkout.
+   another checkout: its containers, or its login volumes after `sandbox down` (the owner
+   checkout is recorded on the Docker daemon in a `<project>_checkout-owner` volume). Volumes
+   created before that record existed have no owner; if they are this checkout's, claim them
+   once with `SANDBOX_CLAIM=1 sandbox status`.
 3. In `log` mode, exfiltration to public hosts is detectable after the fact, not prevented.
    In `strict` mode, the channels left are the ones that must accept data: the model APIs
    (`api.anthropic.com`, `chatgpt.com/backend-api`, `api.openai.com`), and connectors or

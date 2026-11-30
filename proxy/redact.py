@@ -18,7 +18,7 @@ from urllib.parse import unquote_plus
 SENSITIVE_KEYS = frozenset({
     "access_token", "refresh_token", "id_token", "token", "client_secret", "code",
     "code_verifier", "password", "api_key", "apikey", "key", "secret", "session",
-    "assertion",
+    "assertion", "raw_key",
     # Signed URLs: GitHub release assets (?jwt=), Azure SAS (?sig=), S3 presigned
     # (X-Amz-Signature, X-Amz-Credential), GCS (X-Goog-Signature), CloudFront (Signature).
     "jwt", "sig", "signature", "credential",
@@ -69,17 +69,17 @@ def redact_query(query: str) -> tuple[str, list[str]]:
 def redact_url(url: str, keep_query: bool) -> tuple[str, list[str]]:
     """Returns (url for the log, query key names).
 
-    keep_query=False drops the query string (and fragment) entirely; keep_query=True keeps
-    it with sensitive values redacted. The key names are returned either way.
+    keep_query=False drops the query string and fragment entirely; keep_query=True keeps
+    both with sensitive values redacted (OAuth implicit flows put tokens in the fragment).
+    The query key names are returned either way.
     """
+    url, hsep, frag = url.partition("#")
     base, sep, query = url.partition("?")
-    if not sep:
-        return url, []
-    query, hsep, frag = query.partition("#")
-    redacted, keys = redact_query(query)
+    redacted, keys = redact_query(query) if sep else ("", [])
     if not keep_query:
         return base, keys
-    return f"{base}?{redacted}" + (f"#{frag}" if hsep else ""), keys
+    out = f"{base}?{redacted}" if sep else base
+    return out + (f"#{redact_query(frag)[0]}" if hsep else ""), keys
 
 
 def redact_json(obj):

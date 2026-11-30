@@ -93,6 +93,10 @@ class MatchTests(unittest.TestCase):
 
     def test_path_tricks(self):
         self.assertFalse(self.ok("github.com", "POST", "/o/r/../x/git-upload-pack"))
+        # The denial reason is logged: it must not carry the query (may hold credentials).
+        reason = self.p.check("github.com", "GET", "/a/../b?token=SECRETVALUE")[1]
+        self.assertIn("suspicious path", reason)
+        self.assertNotIn("SECRET", reason)
         self.assertFalse(self.ok("github.com", "POST", "/o/r/%2e%2e/git-upload-pack"))
         self.assertFalse(self.ok("github.com", "POST", "/o/r/git-receive-pack?x=/git-upload-pack"))
         self.assertTrue(self.ok("github.com", "POST", "/o/r/git%2Dupload-pack"))  # decoded match
@@ -133,8 +137,10 @@ class ModeFileTests(unittest.TestCase):
         self.assertEqual(P.read_mode(self.path)[0], "strict")
 
     def test_values(self):
-        for value, expect in ((b"LOG\n", "log"), (b"  log  ", "log"), (b"strict\n", "strict"),
-                              (b"Strict", "strict"), (b"garbage", "strict"), (b"", "strict"),
+        # Only the canonical spelling (plus the trailing newline `sandbox mode` writes) is log.
+        for value, expect in ((b"log\n", "log"), (b"log", "log"), (b"LOG\n", "strict"),
+                              (b"  log  ", "strict"), (b"log\n\n", "strict"), (b"log\r\n", "strict"),
+                              (b"\tlog", "strict"), (b"strict\n", "strict"), (b"Strict", "strict"), (b"garbage", "strict"), (b"", "strict"),
                               (b"lo g", "strict"), (b"log\nlog", "strict"), (b"\xef\xbb\xbflog", "strict")):
             _write_atomic(self.path, value)
             self.assertEqual(self.m.get(), expect, value)
@@ -282,7 +288,7 @@ class RedactTests(unittest.TestCase):
                   "code_verifier", "password", "api_key", "API-KEY", "apikey", "key", "secret",
                   "session", "assertion", "github_token", "x-api-key", "client_assertion",
                   "jwt", "sig", "Signature", "X-Amz-Signature", "X-Amz-Credential",
-                  "X-Amz-Security-Token", "X-Goog-Signature", "credential"):
+                  "X-Amz-Security-Token", "X-Goog-Signature", "credential", "raw_key"):
             self.assertTrue(R.is_sensitive(k), k)
         for k in ("grant_type", "state", "client_id", "max_tokens", "keys", "codes", "name",
                   "redirect_uri", "scope", "X-Amz-Date", "X-Amz-Expires", "response-content-disposition"):
@@ -302,6 +308,12 @@ class RedactTests(unittest.TestCase):
         self.assertEqual(R.redact_url(url, keep_query=True),
                          ("https://h.example/cb?code=<redacted len=3>&state=s#frag", ["code", "state"]))
         self.assertEqual(R.redact_url("https://h/p", keep_query=False), ("https://h/p", []))
+        # Fragment-only URLs (OAuth implicit flow): dropped, or redacted when kept.
+        frag = "https://h/cb#access_token=SECRETVALUE&state=s"
+        self.assertEqual(R.redact_url(frag, keep_query=False), ("https://h/cb", []))
+        self.assertEqual(R.redact_url(frag, keep_query=True),
+                         ("https://h/cb#access_token=<redacted len=11>&state=s", []))
+        self.assertNotIn("SECRET", R.redact_url("https://h/a?x=1#token=SECRETVALUE", True)[0])
 
     def test_json_nested(self):
         body = {"access_token": "AAA", "expires_in": 3600, "user": {"Password": "pw", "name": "n"},
@@ -315,6 +327,13 @@ class RedactTests(unittest.TestCase):
         self.assertTrue(out["session"].startswith("<redacted len="))
         self.assertIsNone(out["token"])
         self.assertEqual(out["redirect"], "https://x/cb?code=<redacted len=2>&state=1")
+
+    def test_raw_key_body(self):
+        # pins.token_values pins raw_key; the body log must never show it.
+        key = "sk-ant-api03-" + "k" * 30
+        out = R.redact_body_text(json.dumps({"raw_key": key, "id": "x"}), "application/json")
+        self.assertNotIn(key, out)
+        self.assertEqual(N.token_values(json.dumps({"raw_key": key}).encode()), [key])
 
     def test_form(self):
         out = R.redact_body_text("grant_type=refresh_token&refresh_token=r1&client_id=c",
@@ -518,6 +537,13 @@ class PinTests(unittest.TestCase):
         old = time.time() - (N.TTL_DAYS + 1) * 86400
         self.store.add(MINE, "window", "h", now=old)
         self.assertFalse(N.PinStore(self.path).has(MINE))
+        # A long-running proxy must not revive an expired pin on use, and drops it from disk.
+        live = N.PinStore(self.path)
+        live.add(THEIRS, "window", "h", now=time.time())
+        self.assertTrue(live.has(THEIRS, now=time.time() + (N.TTL_DAYS - 1) * 86400))
+        self.assertFalse(live.has(THEIRS, now=time.time() + (2 * N.TTL_DAYS + 1) * 86400))
+        with open(self.path) as f:
+            self.assertNotIn(N.digest(THEIRS), f.read())
         with open(self.path, "w") as f:
             f.write("{garbage")
         s = N.PinStore(self.path, on_error=self.errors.append)

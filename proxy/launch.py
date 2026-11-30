@@ -56,6 +56,11 @@ def main() -> None:
     # model-API guard) runs; mitmproxy may even switch to streaming mid-body.
     if any("stream_large_bodies" in a for a in args):
         sys.exit("launch.py: refusing stream_large_bodies; requests must be buffered to be checked")
+    # mitmdump's console dumper prints every flow's URL (query included) to stdout, i.e. to
+    # `docker logs`, bypassing the audit log's redaction. The JSONL log is the record.
+    if any(a in ("-v", "--verbose") or "flow_detail" in a or "flow-detail" in a for a in args):
+        sys.exit("launch.py: refusing flow_detail/-v; flows must not be dumped to the console")
+    args = args + ["--set=flow_detail=0"]
 
     drop_privileges()
     os.environ["HOME"] = "/home/mitmproxy"  # mitmproxy confdir is ~/.mitmproxy

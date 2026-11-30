@@ -158,7 +158,8 @@ class Policy:
             return False, f"host {host} is not in the strict policy"
         p = norm_path(path)
         if p is None:
-            return False, f"suspicious path {path!r} (dot segments / backslash)"
+            # Query dropped: the reason is logged and a query may carry credentials.
+            return False, f"suspicious path {path.partition('?')[0][:200]!r} (dot segments / backslash)"
         for r in rules:
             if r.methods is not None and method not in r.methods:
                 continue
@@ -213,9 +214,10 @@ class _Watched:
 def read_mode(path: str) -> tuple[str, str | None]:
     """The single parser for policy/mode, used by the proxy and (via --mode) the host.
 
-    Returns (mode, reason). reason is None when the file says exactly "log" or "strict"
-    (case-insensitive, surrounding whitespace ignored); otherwise mode is "strict" and
-    reason says why: missing, unreadable, invalid UTF-8, empty, or unrecognized value.
+    Returns (mode, reason). reason is None when the file says exactly "log" or "strict",
+    optionally followed by one newline (what `sandbox mode` writes); anything else, including
+    other case or extra whitespace, means "strict" and reason says why: missing, unreadable,
+    invalid UTF-8, empty, or unrecognized value. Fail closed: only canonical "log" opens egress.
     """
     _, text, err = _Watched(path)._read()
     return _mode_from(text, err)
@@ -224,10 +226,10 @@ def read_mode(path: str) -> tuple[str, str | None]:
 def _mode_from(text: str | None, err: str | None) -> tuple[str, str | None]:
     if text is None:
         return "strict", err or "unreadable"
-    value = text.strip().lower()
+    value = text[:-1] if text.endswith("\n") else text
     if value in MODES:
         return value, None
-    if not value:
+    if not value.strip():
         return "strict", "mode file is empty"
     return "strict", f"unrecognized value {_ascii(value)}"
 

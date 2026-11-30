@@ -82,8 +82,7 @@ services:
       # Host dotfiles, read-only; copied into a writable home on start.
       - ${HOME}/.config/nvim:/host-config/nvim:ro
       - ${HOME}/.config/tmux:/host-config/tmux:ro
-      - ${HOME}/.config/lazygit:/host-config/lazygit:ro
-      # yazi: allowlisted entries only, added by bin/sandbox (.managed.override.yml)
+      # lazygit and yazi: allowlisted entries only, added by bin/sandbox (.managed.override.yml)
       - claude-home:/home/agent/.claude
       - codex-home:/home/agent/.codex
       - nvim-data:/home/agent/.local/share/nvim

@@ -51,11 +51,13 @@ def window(open_: bool) -> None:
         os.unlink(p)
 
 
-def send(method, url, headers=None, body=b"", resp=None):
-    """Run request (+ response) hooks. Returns (forwarded, flow)."""
+def send(method, url, headers=None, body=b"", resp=None, target=None):
+    """Run request (+ response) hooks. Returns (forwarded, flow). target = the hostname the
+    upstream connection was opened for (server_connect's _TARGET; default: the URL's host)."""
     f = tflow.tflow()
     f.request = http.Request.make(method, url, body, headers or {})
-    f.client_conn.sni = f.request.host
+    f.client_conn.sni = target or f.request.host
+    audit._TARGET[f.server_conn.id] = target or f.request.host
     f.response = None
     A.request(f)
     if f.response is not None:      # the proxy answered itself: denied
@@ -89,6 +91,21 @@ class PinFlowTests(unittest.TestCase):
     def tearDown(self):
         window(False)
         set_mode("strict")
+
+    def test_0_fronted_response_never_pins(self):
+        # Log mode forwards a fronted request (would-deny) to the server the agent picked:
+        # neither the window nor lineage may learn from it.
+        set_mode("log")
+        a, r = tok("fronted-a"), tok("fronted-r")
+        window(True)
+        ok, f = send("POST", TOKEN_URL, {"content-type": "application/json"},
+                     json.dumps({"grant_type": "authorization_code", "code": "c" * 40}).encode(),
+                     {"access_token": a, "refresh_token": r}, target="fronting-target.example")
+        self.assertTrue(ok)
+        self.assertEqual(f.metadata["policy"]["verdict"], "would-deny")
+        window(False)
+        set_mode("strict")
+        self.assertFalse(api(a))
 
     def test_1_no_credentials_pass(self):
         self.assertTrue(send("GET", "https://api.anthropic.com/api/hello")[0])

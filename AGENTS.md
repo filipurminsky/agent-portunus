@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for AI agents working on this repository. User-facing docs are in `README.md`.
+Guidance for AI agents working on this repository. The [README](README.md) contains the quick start and links to the user guides in `docs/`.
 
 A Docker sandbox for running Claude Code and Codex. The agent container sees only
 `$SANDBOX_DIR` (default `~/sandbox`) at `/workspace`, and its only way to the internet is a
@@ -21,6 +21,7 @@ regression unless the user explicitly asked for it. Read
 | `docker-compose.yml` | two networks: `internal` (sandbox + proxy, `internal: true`) and `egress` (proxy only); project name = `COMPOSE_PROJECT_NAME` (set by `bin/sandbox`, default `agent-portunus`) |
 | `docker-compose.dind.yml` | `docker` service (on `internal` too): Docker daemon for the agent under Sysbox; added only when the daemon has `sysbox-runc` |
 | `sandbox/Dockerfile`, `entrypoint.sh`, `sync-dotfiles` | Ubuntu 24.04 image, non-root `agent`, CA install, read-only dotfile copy |
+| `sandbox/agent-instructions.md` | what the agents are told about the sandbox: `/etc/claude-code/CLAUDE.md` + top of Codex's `AGENTS.md`; keep in sync with what the policy and `bin/sandbox` do |
 | `proxy/Dockerfile`, `launch.py`, `healthcheck.py` | proxy image: addon baked in, launcher (no `-s`, no reload, exits if the addon fails), enforcement-proving healthcheck |
 | `proxy/audit.py` | mitmproxy addon: connect gatekeeper, policy enforcement, revocation, JSONL audit log |
 | `proxy/policy.py` | pure policy parser/matcher, file reloaders, CLI (`--check`, `--test`, `--mode`) |
@@ -34,7 +35,8 @@ regression unless the user explicitly asked for it. Read
 | `policy/mode` | runtime state `log`/`strict` (missing/invalid = strict), written by the host, gitignored |
 | `policy/pin-window` | login window end (epoch s), written by `sandbox login`, gitignored |
 | `state/pins.json` | SHA-256 hashes of pinned AI credentials; proxy-only mount, gitignored |
-| `bin/sandbox` | host-side bash wrapper for everything (up, shell, mode, allow, denied, send, import, vm, ...); `vm_mounts` = what the Colima VM sees |
+| `bin/sandbox` | host-side bash wrapper for everything (up, shell, mode, allow, denied, in, out, git-push, vm, ...); `vm_mounts` = what the Colima VM sees |
+| `completions/_sandbox` | zsh completion; never runs git (reads dir names and ref files) |
 | `bin/selftest.sh` | `sandbox selftest [--modes]`: end-to-end checks of the running stack, audit log as oracle |
 | `logs/`, `ca/`, `bundles/` | audit log, proxy CA private key, exported git bundles; gitignored, never commit or print keys |
 

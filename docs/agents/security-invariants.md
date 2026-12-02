@@ -6,8 +6,10 @@ explicitly asked for it.
 
 1. **Mounts:** never mount `~`, `~/.ssh`, `~/.aws`, `~/.config` as a whole, host `~/.claude`
    or `~/.codex`, or the Docker socket. Dotfiles are mounted read-only, as
-   specific config dirs (or allowlisted entries, like yazi's: never its `vfs.toml`); nothing
-   that names remote systems or holds credentials (`~/.gitconfig`, `vfs.toml`, `state.yml`). Only the CA *public*
+   specific config dirs (or allowlisted entries, like yazi's and lazygit's: never `vfs.toml` or
+   lazygit's `state.yml`); nothing that names remote systems, host paths or holds credentials
+   (`~/.gitconfig`, `vfs.toml`, `state.yml`). Filter at the bind mount, not in `sync-dotfiles`:
+   the mount itself is readable by the agent. Only the CA *public*
    cert goes into the sandbox.
 2. **Network:** the sandbox service is on `internal` only. Don't add `egress`, `ports`,
    `network_mode: host`, or `extra_hosts` to it.
@@ -15,7 +17,8 @@ explicitly asked for it.
    it. `server_connect` checks every resolved IP with `is_global` and pins the connection to
    the checked IP (DNS rebinding). (mitmproxy's `block_global` option is about which
    *clients* may connect, not destinations; it is unrelated to this check.)
-4. **Fail closed:** `policy/mode` must say exactly `log` for log mode; missing, empty,
+4. **Fail closed:** `policy/mode` must say exactly `log` (one trailing newline allowed; no
+   case folding or whitespace stripping) for log mode; missing, empty,
    unreadable, invalid UTF-8 or unknown means `strict`, and a failed read is never cached.
    The host reads the mode with the same parser (`policy.py --mode`). A policy file with
    errors keeps the last good policy, and if none exists strict denies everything. Every
@@ -41,10 +44,14 @@ explicitly asked for it.
    sha256, CLI versions); upgrades are explicit ARG bumps.
 8. **Host git never runs inside an agent-controlled repo.** Changes leave the sandbox as a
    `git bundle` imported into a host-owned clone; `sandbox check` is advisory only. Repos
-   enter the same way (`sandbox send`): host git runs only in the host clone (`host_clone`
+   enter the same way (`sandbox in`): host git runs only in the host clone (`host_clone`
    checks it is outside `$SANDBOX_DIR`), and the bundle is streamed into the container over
    stdin. The host never writes into `$SANDBOX_DIR` (the agent could plant symlinks there).
    Default refs exclude `refs/stash` and remotes (no `--all`).
+   `out` moves only refs in the host clone (local branches: create or fast-forward, never
+   one checked out in a worktree, never a checkout). `git-push` pushes from the host clone,
+   asks first, never forces. A CLONE found from the current directory is located by walking
+   up to `.git` by hand and still goes through `host_clone`. Shell completion never runs git.
 9. **Credential pinning:** requests to Anthropic/OpenAI hosts (`pins.PINNED_DOMAINS`) may
    carry only credentials whose SHA-256 is pinned (strict: 403, log: `would-deny`), so the
    agent can't use someone else's account to carry data out. Pins are learned only (a) while
@@ -54,7 +61,11 @@ explicitly asked for it.
    credential-like field of any length or name, nothing credential-like in the query, a
    single JSON object or form body, every header credential pinned. Never "all values I can
    see are pinned": the agent can read the user's pinned tokens and add its own next to them.
-   Never learn from other responses (agent-controlled content).
+   Never learn from other responses (agent-controlled content), nor from a flow whose Host
+   doesn't match its SNI and connection target (`_identity_mismatch`): log mode forwards such
+   a request to a server the agent chose. Expiry (`TTL_DAYS`) is checked on every lookup, not
+   only at startup. Token fields pinned from responses use `redact.is_sensitive`, so anything
+   pinned is also redacted in the log.
    Only hashes are stored, in `state/` (proxy-only mount, 0600); tokens never go to disk or
    the log. `state/` and `policy/` must never be mounted into the sandbox.
 10. **Model API guard** (`apiguard.py`): requests to provider hosts that make the provider
@@ -66,7 +77,9 @@ explicitly asked for it.
 11. **No request streaming:** never enable `stream_large_bodies` (`launch.py` refuses it). A
     streamed request is forwarded before the `request` hook runs, and mitmproxy can switch to
     streaming mid-body. Memory is bounded by the proxy's `mem_limit` instead.
-12. **Logging:** metadata only by default (`AUDIT_BODIES=0`: no bodies, URL query stripped);
+12. **Logging:** metadata only by default (`AUDIT_BODIES=0`: no bodies, URL query and
+   fragment stripped; denial reasons never embed the query). mitmdump's console flow dumper is
+   off (`launch.py` forces `flow_detail=0`), so `docker logs` never carries URLs;
    credential keys in queries/JSON/forms and auth headers are always redacted; the log is
    0600 in a 0700 dir. `FLOW_FILE` captures are unredacted and opt-in. SSE responses are
    streamed and teed (never buffer a whole LLM stream); WebSocket messages and TCP tunnels

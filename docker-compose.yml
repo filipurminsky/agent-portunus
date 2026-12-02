@@ -75,6 +75,9 @@ services:
       NO_PROXY: localhost,127.0.0.1
       no_proxy: localhost,127.0.0.1
       TERM: ${TERM:-xterm-256color}
+      # Telemetry is denied by the policy anyway; these stop the attempts (log noise).
+      DISABLE_ERROR_REPORTING: "1"   # Claude Code error reports
+      NEXT_TELEMETRY_DISABLED: "1"   # Next.js
       COLORTERM: truecolor
     volumes:
       - ${SANDBOX_DIR:-${HOME}/sandbox}:/workspace
@@ -82,8 +85,7 @@ services:
       # Host dotfiles, read-only; copied into a writable home on start.
       - ${HOME}/.config/nvim:/host-config/nvim:ro
       - ${HOME}/.config/tmux:/host-config/tmux:ro
-      - ${HOME}/.config/lazygit:/host-config/lazygit:ro
-      # yazi: allowlisted entries only, added by bin/sandbox (.managed.override.yml)
+      # lazygit and yazi: allowlisted entries only, added by bin/sandbox (.managed.override.yml)
       - claude-home:/home/agent/.claude
       - codex-home:/home/agent/.codex
       - nvim-data:/home/agent/.local/share/nvim

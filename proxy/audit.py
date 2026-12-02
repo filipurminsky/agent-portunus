@@ -322,12 +322,9 @@ def _evaluate(flow: http.HTTPFlow) -> tuple[bool, str]:
     host = _req_host(flow)
     if req.scheme != "https" or req.port != 443:
         return False, f"only https on port 443 is allowed ({req.scheme}://{host}:{req.port})"
-    sni = flow.client_conn.sni
-    if sni and pol.norm_host(sni) != host:
-        return False, f"Host {host!r} does not match TLS SNI {sni!r} (domain fronting)"
-    target = _TARGET.get(flow.server_conn.id)
-    if target and target != host:
-        return False, f"Host {host!r} does not match connection target {target!r} (domain fronting)"
+    bad = _identity_mismatch(flow, require_target=False)
+    if bad:
+        return False, bad
     ok, reason = POLICY.get().check(host, req.method, req.path)
     if ok and pinmod.is_pinned_host(host):
         for cred in pinmod.header_credentials(req.headers.items(multi=True)):
@@ -338,6 +335,25 @@ def _evaluate(flow: http.HTTPFlow) -> tuple[bool, str]:
         if not g_ok:
             return False, f"model API guard: {g_reason}"
     return ok, reason
+
+
+def _identity_mismatch(flow: http.HTTPFlow, require_target: bool) -> str | None:
+    """Why the Host header / :authority is not the host this flow really talks to, or None.
+
+    Host must equal the client's TLS SNI (if any) and the hostname the upstream connection
+    was opened to. require_target=True also demands that the upstream connection is known
+    (it is by the time a response arrives); the request hook may run before it is opened.
+    """
+    host = _req_host(flow)
+    sni = flow.client_conn.sni
+    if sni and pol.norm_host(sni) != host:
+        return f"Host {host!r} does not match TLS SNI {sni!r} (domain fronting)"
+    target = _TARGET.get(flow.server_conn.id)
+    if target and target != host:
+        return f"Host {host!r} does not match connection target {target!r} (domain fronting)"
+    if require_target and not target:
+        return "upstream connection target unknown"
+    return None
 
 
 def _req_host(flow: http.HTTPFlow) -> str:
@@ -436,7 +452,10 @@ class Audit:
             _PROBE_CLIENT.add(flow.client_conn.id)
         mode = MODE.get()
         host = _req_host(flow)
-        if pinmod.is_pinned_host(host):
+        # Learning needs a verified provider identity in every mode: in log mode a fronted
+        # request is still forwarded (would-deny), to a server the agent picked.
+        if pinmod.is_pinned_host(host) and flow.request.scheme == "https" \
+                and flow.request.port == 443 and not _identity_mismatch(flow, require_target=False):
             _pin_learn_request(flow, host)
         ok, reason = _evaluate(flow)
         if ok:
@@ -475,7 +494,7 @@ class Audit:
         # Runs before the response is relayed, so a refreshed token is pinned before the
         # client can use it. Only token endpoints teach the store (see pins.py).
         how = flow.metadata.get("pin_trust")
-        if how and 200 <= flow.response.status_code < 300 \
+        if how and not _identity_mismatch(flow, require_target=True) and 200 <= flow.response.status_code < 300 \
                 and pinmod.is_token_endpoint(_req_host(flow), flow.request.method, flow.request.path):
             for tok in pinmod.token_values(_decoded(flow.response)):
                 _pin(tok, how, flow, _req_host(flow))

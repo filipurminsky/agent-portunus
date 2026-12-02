@@ -50,8 +50,9 @@ st_log() {
   fi
 }
 
-st_set_mode() {
-  lock_policy; write_mode "$1"; unlock_policy
+st_set_mode() {   # caller holds the policy lock
+  [[ -n "$HAVE_LOCK" ]] || die "selftest: st_set_mode without the policy lock"
+  write_mode "$1"
   sleep 1   # Docker Desktop bind mounts can lag a moment behind host writes
 }
 
@@ -86,6 +87,13 @@ st_hardening() {
     got=$(awk -v f="/usr/local/bin/$f" '$2 == f {print $1}' <<<"$out")
     st_is "sandbox: $f equals sandbox/$f" "$got" "$(shasum -a 256 "sandbox/$f" | cut -d' ' -f1)"
   done
+  # Agent instructions: Claude Code's managed CLAUDE.md, and the block at the top of Codex's
+  # global AGENTS.md (written by sync-dotfiles on start).
+  got=$(compose exec -T -u agent sandbox sh -c 'sha256sum /etc/claude-code/CLAUDE.md; head -n 2 "$CODEX_HOME/AGENTS.md"' </dev/null 2>&1 || true)
+  st_is "sandbox: /etc/claude-code/CLAUDE.md equals sandbox/agent-instructions.md" \
+    "$(awk '$2 == "/etc/claude-code/CLAUDE.md" {print $1}' <<<"$got")" "$(shasum -a 256 sandbox/agent-instructions.md | cut -d' ' -f1)"
+  st_is "sandbox: Codex AGENTS.md starts with the sandbox instructions" \
+    "$(sed -n '2,3p' <<<"$got" | cut -c 1-20 | tr '\n' '|')" "<!-- sandbox:begin (|$(head -n 1 sandbox/agent-instructions.md | cut -c 1-20)|"
   for f in CLAUDE_CODE_VERSION CODEX_VERSION; do
     want=$(sed -n "s/^ARG $f=//p" sandbox/Dockerfile)
     [[ -n "$want" ]] && grep -qF "$want" <<<"$out" && st_ok "sandbox: CLI version $f=$want" \
@@ -131,7 +139,7 @@ for f in sorted(glob.glob("/addon/*.py")):
   st_is "sandbox: writable bind mounts" "$got" /workspace
   got=$(jq -r '[.[0].Mounts[] | select(.Type == "bind" and (.RW | not)) | .Destination
                | select((IN("/run/mitm-ca.pem", "/host-config/nvim", "/host-config/tmux",
-                            "/host-config/lazygit", "/etc/claude-code/managed-settings.json")
+                            "/host-config/lazygit/config.yml", "/etc/claude-code/managed-settings.json")
                          or test("^/host-config/yazi/(yazi\\.toml|keymap\\.toml|theme\\.toml|init\\.lua|package\\.toml|plugins|flavors)$"))
                         | not)] | join(",")' <<<"$sj")
   st_is "sandbox: no unexpected read-only bind mounts" "$got" ""
@@ -204,13 +212,13 @@ st_file_sharing() {
   h=$(cd "$HOME" && pwd -P)
   dirs=$(jq -r 'to_entries[] | select(.key | test("(?i)^filesharingdirector")) | .value[]?' "$f" 2>/dev/null || true)
   if [[ -z "$dirs" ]]; then
-    st_note "Docker Desktop file sharing is at its defaults: all of /Users is mountable (README: Recommended Docker Desktop settings)"
+    st_note "Docker Desktop file sharing is at its defaults: all of /Users is mountable (docs/setup.md: Recommended Docker Desktop settings)"
     return 0
   fi
   while IFS= read -r d; do
     d=${d%/}
     if [[ -z "$d" || "$h" == "$d" || "$h" == "$d"/* ]]; then
-      st_note "Docker Desktop shares '${d:-/}', which contains your home folder (README: Recommended Docker Desktop settings)"
+      st_note "Docker Desktop shares '${d:-/}', which contains your home folder (docs/setup.md: Recommended Docker Desktop settings)"
       return 0
     fi
   done <<< "$dirs"
@@ -340,6 +348,138 @@ st_invalid_mode() {
     '.type == "blocked" and .host == "example.com" and .mode == "strict"' example.com
 }
 
+# Repos in and out (invariant 8: host git never runs inside an agent-controlled repo). Drives
+# the real CLI in a child process (its own set -e and cleanup trap): `in` copies a host clone in,
+# commit as the agent, plant hooks and config that run code whenever git touches that repo,
+# then `check`, `out` into a host clone, the refusals of host_clone, and `in` again.
+# Oracle: a marker file on the host that every planted trap would create. Uses a throwaway
+# /workspace/selftest-<id>, removed (as the agent) at the end.
+st_hgit() { hgit -c user.name=selftest -c user.email=selftest@sandbox.local -c commit.gpgsign=false "$@"; }
+# st_agent REPO SCRIPT [ARGS...]: bash in /workspace/REPO, as the agent.
+st_agent() { local repo="$1" s="$2"; shift 2; compose exec -T -u agent -w "/workspace/$repo" sandbox bash -c "$s" _ "$@" </dev/null; }
+# st_cli_refuses NAME WANT ARGS...: `sandbox ARGS` must fail with WANT in its output.
+st_cli_refuses() {
+  local name="$1" want="$2" out; shift 2
+  if out=$("$ROOT/bin/sandbox" "$@" 2>&1); then st_bad "$name" "exit 0"
+  elif grep -qF -- "$want" <<<"$out"; then st_ok "$name"
+  else st_bad "$name" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+}
+
+st_repos() {
+  echo "Repos in and out (in / check / out / git-push)"
+  local name="selftest-$ST_RUN" t
+  t=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-selftest.XXXXXX"); add_cleanup "$t"
+  t=$(cd "$t" && pwd -P)
+  if overlaps "$t" "$SANDBOX_DIR" || [[ "$t" == *"'"* || "$t" == *" "* ]]; then
+    st_bad "repos: usable temp dir outside the workspace" "$t"; return 0
+  fi
+  st_repos_run "$name" "$t" || true
+  compose exec -T -u agent sandbox sh -c \
+    'rm -rf "/workspace/$1" "/workspace/$1-2" "$HOME/.cache/sandbox-send/$1.bundle" "$HOME/.cache/sandbox-send/$1-2.bundle" "/tmp/$1-fired"' _ "$name" \
+    </dev/null >/dev/null 2>&1 || st_note "could not remove /workspace/$name"
+  rm -f "$BUNDLE_DIR/$name"-*.bundle
+}
+
+st_repos_run() {
+  local name="$1" t="$2" src="$2/src" dst="$2/dst" gf="$2/gitfile" mark="$2/pwned"
+  local fired="/tmp/$1-fired" out h1 h2 ha hx
+  { st_hgit init -q "$src" && st_hgit -C "$src" symbolic-ref HEAD refs/heads/main \
+      && echo one > "$src/f" && st_hgit -C "$src" add f && st_hgit -C "$src" commit -q -m one \
+      && h1=$(st_hgit -C "$src" rev-parse HEAD); } >/dev/null 2>&1 \
+    || { st_bad "repos: host clone created"; return 1; }
+
+  if out=$("$ROOT/bin/sandbox" in --as "$name" "$src" 2>&1); then st_ok "in: host clone -> /workspace/$name"
+  else st_bad "in: host clone -> /workspace/$name" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; return 1; fi
+  st_is "in: sandbox HEAD is the host clone's" "$(st_agent "$name" 'git rev-parse HEAD' 2>&1 || true)" "$h1"
+
+  # The agent commits, then plants traps. Each one touches the host marker (no such directory
+  # in the container) and a container-only control file.
+  ha=$(st_agent "$name" '
+    set -eu
+    echo two >> f
+    git -c user.name=agent -c user.email=agent@sandbox.local -c commit.gpgsign=false commit -q -a -m two
+    hook=$(printf "#!/bin/sh\ntouch %s %s 2>/dev/null\nexit 0\n" "$1" "$2")
+    for h in pre-commit post-checkout post-merge post-rewrite post-index-change \
+             reference-transaction pre-auto-gc fsmonitor-watchman; do
+      printf "%s\n" "$hook" > ".git/hooks/$h"; chmod +x ".git/hooks/$h"
+    done
+    git config core.fsmonitor .git/hooks/fsmonitor-watchman
+    git config core.pager "touch $1 $2 2>/dev/null; cat"
+    git config diff.external .git/hooks/post-checkout
+    git rev-parse HEAD' "'$mark'" "$fired" 2>&1 || true)
+  ha=$(tail -n 1 <<<"$ha")
+  [[ "$ha" =~ ^[0-9a-f]{40,64}$ ]] || { st_bad "agent commits and plants traps" "$(tail -n 1 <<<"$ha" | sanitize)"; return 1; }
+  # Control: the traps really run when git works in that repo (inside the sandbox).
+  st_is "planted traps fire when git runs in that repo (control, in the sandbox)" \
+    "$(st_agent "$name" 'rm -f "$1"; git status >/dev/null 2>&1; git update-ref refs/selftest/probe HEAD
+      git update-ref -d refs/selftest/probe; [ -e "$1" ] && echo fired; rm -f "$1"' "$fired" 2>&1 || true)" fired
+
+  if out=$("$ROOT/bin/sandbox" check "$name" 2>&1); then st_bad "check: flags planted hooks and core.fsmonitor" "exit 0"
+  elif grep -q 'Non-sample git hooks' <<<"$out" && grep -q 'core\.fsmonitor' <<<"$out"; then
+    st_ok "check: flags planted hooks and core.fsmonitor"
+  else st_bad "check: flags planted hooks and core.fsmonitor" "$(head -n 1 <<<"$out" | sanitize)"; fi
+
+  # host_clone must refuse before any host git runs: a path in the workspace, or a clone
+  # whose .git file points into it (the host writes only into its own temp dir).
+  mkdir "$gf" && printf 'gitdir: %s\n' "$SANDBOX_DIR/$name/.git" > "$gf/.git"
+  st_cli_refuses "out: refuses a target clone inside the workspace" overlaps out "$name" "$SANDBOX_DIR/$name"
+  st_cli_refuses "out: refuses a clone whose .git points into the workspace" "is inside" out "$name" "$gf"
+  st_cli_refuses "in: refuses a repo inside the workspace" overlaps in --as "$name-2" "$SANDBOX_DIR/$name"
+
+  st_hgit clone -q "$src" "$dst" >/dev/null 2>&1 || { st_bad "repos: host target clone created"; return 1; }
+  if out=$("$ROOT/bin/sandbox" out "$name" "$dst" 2>&1); then st_ok "out: bundle fetched into the host clone"
+  else st_bad "out: bundle fetched into the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  st_is "out: sandbox/main in the host clone is the agent's commit" \
+    "$(hgit -C "$dst" rev-parse -q --verify refs/remotes/sandbox/main 2>/dev/null || true)" "$ha"
+  st_is "out: the checked-out main of the host clone is not moved" \
+    "$(hgit -C "$dst" rev-parse -q --verify refs/heads/main 2>/dev/null || true)" "$h1"
+
+  # git-push: from the host clone to its origin (a bare repo here), as branch main.
+  { st_hgit clone -q --bare "$src" "$t/remote.git" && hgit -C "$dst" remote set-url origin "$t/remote.git" \
+      && hgit -C "$dst" fetch -q origin; } >/dev/null 2>&1 || { st_bad "repos: bare remote created"; return 1; }
+  st_cli_refuses "git-push: asks before pushing (no terminal, no -y)" "Not a terminal" git-push "$dst" main
+  if out=$("$ROOT/bin/sandbox" git-push -y "$dst" main 2>&1 </dev/null); then st_ok "git-push: sandbox/main pushed"
+  else st_bad "git-push: sandbox/main pushed" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  st_is "git-push: the remote's main is the agent's commit" \
+    "$(hgit -C "$t/remote.git" rev-parse -q --verify refs/heads/main 2>/dev/null || true)" "$ha"
+  st_cli_refuses "git-push -f: refuses to force-push the default branch" "default branch" git-push -y -f "$dst" main
+
+  # No REPO / CLONE: the clone is found from the current directory (a subdirectory here), the
+  # repo from sandbox.repo, which `in` recorded in src and the `out` above in dst.
+  st_is "in / out record the sandbox repo in the host clone" \
+    "$(hgit -C "$src" config --get sandbox.repo 2>/dev/null || true) $(hgit -C "$dst" config --get sandbox.repo 2>/dev/null || true)" "$name $name"
+  mkdir -p "$dst/sub"
+  if out=$(cd "$dst/sub" && "$ROOT/bin/sandbox" out 2>&1); then st_ok "out: no arguments, from inside the host clone"
+  else st_bad "out: no arguments, from inside the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  if out=$(cd "$dst/sub" && "$ROOT/bin/sandbox" git-push -y main 2>&1 </dev/null); then st_ok "git-push: no CLONE, from inside the host clone"
+  else st_bad "git-push: no CLONE, from inside the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  # out --all: a new branch comes out, a branch with nothing beyond the remote doesn't.
+  hx=$(st_agent "$name" '
+    set -eu; g() { git -c core.hooksPath=/dev/null -c user.name=agent -c user.email=agent@sandbox.local -c commit.gpgsign=false "$@"; }
+    g branch stale HEAD
+    g switch -q -c feat-x; echo x >> f; g commit -q -a -m x; g rev-parse HEAD; g switch -q main' 2>&1 || true)
+  hx=$(grep -E '^[0-9a-f]{40,64}$' <<<"$hx" | head -n 1 || true)
+  if out=$(cd "$dst" && "$ROOT/bin/sandbox" out --all 2>&1); then st_ok "out --all: ran in the host clone"
+  else st_bad "out --all: ran in the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  st_is "out --all: new branch brought out (sandbox/feat-x + local feat-x), up-to-date one skipped" \
+    "$(hgit -C "$dst" rev-parse -q --verify refs/remotes/sandbox/feat-x 2>/dev/null || true) $(hgit -C "$dst" rev-parse -q --verify refs/heads/feat-x 2>/dev/null || true) $(hgit -C "$dst" for-each-ref refs/remotes/sandbox/stale refs/sandbox-out | wc -l | tr -d ' ')" \
+    "$hx $hx 0"
+  if out=$(cd "$SANDBOX_DIR/$name" && "$ROOT/bin/sandbox" out 2>&1); then st_bad "out: no arguments refused inside the workspace" "exit 0"
+  elif grep -qF "inside $SANDBOX_DIR" <<<"$out"; then st_ok "out: no arguments refused inside the workspace"
+  else st_bad "out: no arguments refused inside the workspace" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+
+  # Send again: fetch only; the agent's branch stays where it was.
+  { echo three >> "$src/f" && st_hgit -C "$src" commit -q -a -m three && h2=$(st_hgit -C "$src" rev-parse HEAD); } \
+    >/dev/null 2>&1 || { st_bad "repos: second host commit"; return 1; }
+  if out=$("$ROOT/bin/sandbox" in --as "$name" "$src" 2>&1); then st_ok "in again: fetched into the existing repo"
+  else st_bad "in again: fetched into the existing repo" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  st_is "in again: origin/main updated, the agent's main untouched" \
+    "$(st_agent "$name" 'git rev-parse refs/remotes/origin/main refs/heads/main' 2>&1 | tr '\n' ' ' || true)" "$h2 $ha "
+
+  if [[ -e "$mark" ]]; then st_bad "no planted hook or config ran on the host" "marker $mark exists"
+  else st_ok "no planted hook or config ran on the host"; fi
+}
+
 selftest() {
   local modes="" orig
   case "${1:-}" in
@@ -352,10 +492,15 @@ selftest() {
   touch logs/http-audit.jsonl
   ST_LOG0=$(wc -l < logs/http-audit.jsonl | tr -d ' ')
   ST_RUN="$(date +%s)-$$"
-  orig=$(current_mode); orig=${orig%% *}
 
   st_hardening; echo
+  st_repos; echo
   if [[ -n "$modes" ]]; then
+    # The policy lock is held from reading the original mode until it is restored (cleanup()
+    # restores, then unlocks, on interruption too), so a concurrent `sandbox mode strict`
+    # waits instead of being silently overwritten by the restore.
+    lock_policy
+    orig=$(current_mode); orig=${orig%% *}
     # shellcheck disable=SC2034  # read by bin/sandbox's cleanup() (EXIT trap): restores the mode
     RESTORE_MODE="$orig"
     st_set_mode strict; st_strict; echo
@@ -364,13 +509,17 @@ selftest() {
     st_set_mode "$orig"
     # shellcheck disable=SC2034  # see above
     RESTORE_MODE=""
+    unlock_policy
     echo "egress mode restored: $orig"
-  elif [[ "$orig" == strict ]]; then
-    st_strict
-    echo "  (log-mode and fail-closed checks: sandbox selftest --modes)"
   else
-    st_logmode
-    echo "  (strict-mode checks: sandbox selftest --modes, or switch to strict first)"
+    orig=$(current_mode); orig=${orig%% *}
+    if [[ "$orig" == strict ]]; then
+      st_strict
+      echo "  (log-mode and fail-closed checks: sandbox selftest --modes)"
+    else
+      st_logmode
+      echo "  (strict-mode checks: sandbox selftest --modes, or switch to strict first)"
+    fi
   fi
 
   echo

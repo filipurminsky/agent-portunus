@@ -380,7 +380,7 @@ class ShippedPolicyTests(unittest.TestCase):
         self.assertFalse(self.p.check("registry-1.docker.io", "GET", "/v2/")[0])
 
     def test_dockerhub_rules_when_enabled(self):
-        # README: enable by copying the group's rules into local.policy. Pull-only either way.
+        # docs/security.md: enable by copying the group's rules into local.policy. Pull-only either way.
         with open(self.path) as f:
             text = f.read().replace("[dockerhub] off", "[dockerhub]")
         rules, errors, groups = P.parse(text)
@@ -422,6 +422,14 @@ class ShippedPolicyTests(unittest.TestCase):
             ("index.crates.io", "GET", "/config.json"),
             ("developer.mozilla.org", "GET", "/en-US/"),
             ("nodejs.org", "GET", "/en/docs"),
+            ("api.anthropic.com", "PATCH", "/api/organizations/o1/model_selector_state/cc"),
+            ("conda.anaconda.org", "GET", "/conda-forge/noarch/repodata.json"),
+            ("repo1.maven.org", "GET", "/maven2/org/x/1.0/x-1.0.jar"),
+            ("repo.maven.apache.org", "HEAD", "/maven2/"),
+            ("download.eclipse.org", "GET", "/jdtls/snapshots/latest.txt"),
+            ("releases.hashicorp.com", "GET", "/terraform-provider-aws/5.0.0/x.zip"),
+            ("registry.opentofu.org", "GET", "/v1/providers/hashicorp/aws/versions"),
+            ("ftp.postgresql.org", "GET", "/pub/source/v17.0/postgresql-17.0.tar.gz"),
         ]
         deny = [
             ("github.com", "POST", "/octocat/Hello-World.git/git-receive-pack"),
@@ -448,6 +456,14 @@ class ShippedPolicyTests(unittest.TestCase):
             ("storage.googleapis.com", "GET", "/bucket/x"),
             ("example.com", "GET", "/"),
             ("ghcr.io", "GET", "/"),
+            ("api.anthropic.com", "PATCH", "/api/organizations/o1/members/m1"),
+            ("api.anthropic.com", "PATCH", "/api/organizations/o1/model_selector_state"),
+            ("repo1.maven.org", "PUT", "/maven2/org/x/1.0/x-1.0.jar"),
+            ("conda.anaconda.org", "POST", "/me/upload"),
+            ("releases.hashicorp.com", "POST", "/"),
+            ("deb.debian.org", "GET", "/debian/dists/stable/Release"),
+            ("telemetry.vercel.com", "POST", "/api/v1/events"),
+            ("http-intake.logs.us5.datadoghq.com", "POST", "/api/v2/logs"),
             # Go module mirror fetches attacker-chosen origins ([go] is off by default)
             ("proxy.golang.org", "GET", "/evil.com/data/@v/list"),
             ("sum.golang.org", "GET", "/lookup/evil.com/x@v1.0.0"),

@@ -23,6 +23,7 @@ api.anthropic.com        GET,HEAD       # bootstrap, profile, feature flags, Web
 api.anthropic.com        POST  /v1/messages  /v1/messages/count_tokens   # the model
 api.anthropic.com        POST  /api/event_logging/**  /api/eval/*         # telemetry, feature flags
 api.anthropic.com        POST  /v1/privacy-consents/check  /api/artifacts/mcp
+api.anthropic.com        PATCH /api/organizations/*/model_selector_state/*   # saves the /model choice
 platform.claude.com      GET,HEAD
 platform.claude.com      POST  /v1/oauth/token  /v1/oauth/revoke         # login, refresh, logout
 claude.ai                GET,HEAD       # sign-in pages (authorization runs in your host browser)
@@ -72,6 +73,13 @@ nodejs.org               GET,HEAD  /dist/**  /download/**   # node-gyp headers
 [python]
 pypi.org                 GET,HEAD       # /simple/ index, /pypi/<pkg>/json
 files.pythonhosted.org   GET,HEAD       # package files
+conda.anaconda.org       GET,HEAD       # conda channels (like pypi: owners see download counts only)
+
+# ── Java ─────────────────────────────────────────────────────────────────────────
+# Maven Central. Publishing goes through a separate portal; GET-only here anyway.
+[java]
+repo1.maven.org          GET,HEAD
+repo.maven.apache.org    GET,HEAD
 
 # ── Neovim plugins ───────────────────────────────────────────────────────────────
 # lazy.nvim and nvim-treesitter use the github group; mason also uses npm/python/rust/go.
@@ -79,6 +87,7 @@ files.pythonhosted.org   GET,HEAD       # package files
 api.mason-registry.dev        GET,HEAD
 open-vsx.org                  GET,HEAD
 openvsx.eclipsecontent.org    GET,HEAD
+download.eclipse.org          GET,HEAD   # mason: jdtls (Java language server)
 
 # ── Rust ─────────────────────────────────────────────────────────────────────────
 # Publishing (PUT crates.io/api/v1/crates/new) is denied by GET-only.
@@ -173,6 +182,7 @@ pandas.pydata.org        GET,HEAD
 docs.spring.io           GET,HEAD
 # databases
 www.postgresql.org       GET,HEAD
+ftp.postgresql.org       GET,HEAD       # first-party source and binary downloads
 dev.mysql.com            GET,HEAD
 www.sqlite.org           GET,HEAD
 redis.io                 GET,HEAD
@@ -203,6 +213,8 @@ kubernetes.io            GET,HEAD
 helm.sh                  GET,HEAD
 developer.hashicorp.com  GET,HEAD       # Terraform, Vault, Packer docs
 registry.terraform.io    GET,HEAD       # provider/module docs (and `terraform init` downloads)
+releases.hashicorp.com   GET,HEAD       # hashicorp/* provider zips (terraform init), mason terraform-ls
+registry.opentofu.org    GET,HEAD       # `tofu init`: static index; downloads come from GitHub releases
 docs.cloudflare.com      GET,HEAD
 prometheus.io            GET,HEAD
 grafana.com              GET,HEAD

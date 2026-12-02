@@ -1,0 +1,99 @@
+#compdef sandbox
+# zsh completion for bin/sandbox. Setup: docs/workflows.md (Shell completion).
+#
+# Never runs git or anything else from a repo: sandbox repo names come from the listing of
+# $SANDBOX_DIR, the sandbox/* branches of a host clone from its ref files, read as text.
+
+_sandbox_repos() {
+  local d=${SANDBOX_DIR:-$HOME/sandbox} r
+  local -a repos
+  for r in $d/*(N/); do [[ -e $r/.git ]] && repos+=(${r:t}); done
+  _describe -t repos 'sandbox repo' repos
+}
+
+# Branches imported into a host clone (refs/remotes/sandbox/*). $1: the clone, else the
+# clone the current directory is in.
+_sandbox_imported() {
+  local c=${1:-$PWD} g p
+  local -a b
+  while [[ $c != / && ! -e $c/.git ]]; do c=${c:h}; done
+  g=$c/.git
+  [[ -d $g ]] || return 1   # a .git file (worktree): not followed
+  p=$g/refs/remotes/sandbox/
+  b=( $p**/*(N.) ); b=( ${b#$p} )
+  [[ -r $g/packed-refs ]] \
+    && b+=( ${${(M)${(f)"$(<$g/packed-refs)"}:#* refs/remotes/sandbox/*}##* refs/remotes/sandbox/} )
+  b=( ${(u)b:#HEAD} )
+  _describe -t branches 'imported branch' b
+}
+
+_sandbox_is_clone() { [[ -n $1 && -d ${~1} && -e ${~1}/.git ]]; }
+
+_sandbox() {
+  local -a cmds
+  cmds=(
+    'up:build and start the stack'
+    'shell:attach to tmux in the sandbox'
+    'exec:run a command in the sandbox'
+    'logs:audit log summary'
+    'web:browse recorded flows in mitmweb'
+    'status:show containers, mode, pins'
+    'selftest:end-to-end security checks'
+    'down:stop everything'
+    'vm:Colima VM'
+    'rebuild:rebuild both images from scratch'
+    'send:send a host clone into the sandbox'
+    'export:bundle a sandbox repo into bundles/'
+    'import:fetch a sandbox repo into a host clone'
+    'git-push:push an imported branch from a host clone'
+    'check:scan a sandbox repo for hooks and config'
+    'mode:show or switch the egress mode'
+    'policy-check:validate the policy files'
+    'policy-test:what strict mode does with one request'
+    'policy-report:what was or would be blocked'
+    'policy-selftest:policy engine and pinning tests'
+    'denied:hosts strict mode refused'
+    'allow:allow a host in local.policy'
+    'unallow:remove a host from local.policy'
+    'login:open a credential login window'
+    'pins:list or clear credential pins'
+    'help:usage'
+  )
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'sandbox command' cmds
+    return
+  fi
+  local cmd=$words[2] prev=$words[CURRENT-1]
+  local -a args
+  args=(${words[3,CURRENT-1]})
+  case $cmd in
+    send)
+      if [[ $prev == --as ]]; then _message 'name in the sandbox'
+      elif (( CURRENT == 3 )); then _alternative 'opts:option:(--as)' 'clones:host clone:_files -/'
+      else _files -/; fi ;;
+    import)
+      args=(${args:#-l}); args=(${args:#--lazygit}); args=(${args:#-a}); args=(${args:#--all})
+      if (( $#args == 0 )); then
+        _alternative 'opts:option:(--all --lazygit)' 'repos:sandbox repo:_sandbox_repos' 'clones:host clone:_files -/'
+      elif (( $#args == 1 )) && ! _sandbox_is_clone $args[1]; then _files -/
+      else _message 'ref'; fi ;;
+    git-push)
+      args=(${args:#-y}); args=(${args:#--yes}); args=(${args:#-f}); args=(${args:#--force})
+      if (( $#args == 0 )); then
+        _alternative 'opts:option:(-y -f)' 'branches:imported branch:_sandbox_imported' 'clones:host clone:_files -/'
+      elif _sandbox_is_clone $args[1]; then _sandbox_imported ${~args[1]}
+      else _sandbox_imported; fi ;;
+    export|check) (( CURRENT == 3 )) && _sandbox_repos ;;
+    mode) (( CURRENT == 3 )) && _values 'mode' strict log ;;
+    selftest) (( CURRENT == 3 )) && _values 'option' --modes ;;
+    vm) (( CURRENT == 3 )) && _values 'vm command' start stop status delete ;;
+    up) _values -w 'service' proxy sandbox docker ;;
+    logs) (( CURRENT == 3 )) && _values 'option' -f ;;
+    login) (( CURRENT == 3 )) && _values 'login' close ;;
+    pins) (( CURRENT == 3 )) && _values 'pins' clear ;;
+    policy-test) (( CURRENT == 3 )) && _values 'method' GET HEAD POST PUT PATCH DELETE ;;
+    exec) _normal ;;
+  esac
+}
+
+_sandbox "$@"

@@ -29,7 +29,7 @@ Applies to changes to `policy/strict.policy` (shipped, public) and `policy/local
 ## After changing the shipped policy
 
 - Update the expected allow/deny lists in `proxy/test_policy.py`.
-- Update the group table in `README.md`.
+- Update the group table in the [security guide](../security.md#egress-modes).
 - Run `python3 proxy/test_policy.py` and `bin/sandbox policy-check`.
 - Spot-check with `bin/sandbox policy-test METHOD URL`, e.g.
   `bin/sandbox policy-test POST https://github.com/o/r/git-receive-pack` (expect DENY).

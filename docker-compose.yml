@@ -75,6 +75,9 @@ services:
       NO_PROXY: localhost,127.0.0.1
       no_proxy: localhost,127.0.0.1
       TERM: ${TERM:-xterm-256color}
+      # Telemetry is denied by the policy anyway; these stop the attempts (log noise).
+      DISABLE_ERROR_REPORTING: "1"   # Claude Code error reports
+      NEXT_TELEMETRY_DISABLED: "1"   # Next.js
       COLORTERM: truecolor
     volumes:
       - ${SANDBOX_DIR:-${HOME}/sandbox}:/workspace

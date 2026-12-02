@@ -10,3 +10,22 @@ for name in nvim tmux lazygit yazi; do
     cp -R "$src" "$dst"
   fi
 done
+
+# Codex reads global instructions only from $CODEX_HOME/AGENTS.md. Put the sandbox's block
+# (/etc/sandbox/AGENTS.md, from the image) first in it, replacing an earlier copy and keeping
+# anything else the user wrote there. Runs as the agent, like the rest of this script.
+src=/etc/sandbox/AGENTS.md
+dst=${CODEX_HOME:-$HOME/.codex}/AGENTS.md
+begin='<!-- sandbox:begin (rewritten on every container start; edit outside this block) -->'
+end='<!-- sandbox:end -->'
+if [ -f "$src" ] && [ -d "${dst%/*}" ]; then
+  tmp=$(mktemp "${dst%/*}/.AGENTS.md.XXXXXX")
+  {
+    printf '%s\n' "$begin"; cat "$src"; printf '%s\n' "$end"
+    [ -f "$dst" ] && awk -v b="<!-- sandbox:begin" -v e="$end" '
+      index($0, b) == 1 { skip = 1; next }
+      skip && $0 == e   { skip = 0; next }
+      !skip' "$dst"
+  } > "$tmp"
+  mv -f "$tmp" "$dst"
+fi

@@ -9,8 +9,8 @@ outside `~/sandbox`. Code moves between the two as git bundles, which are plain 
 | edit, build, test, run claude / codex | sandbox (`sandbox shell`) | in `/workspace` = `~/sandbox` |
 | `git commit`, branch, rebase, `lazygit` | sandbox | authored with your host `user.name` / `user.email` |
 | clone / fetch a **public** GitHub repo | sandbox | HTTPS, read-only |
-| clone / fetch a **private** repo | host, then `sandbox send` | the sandbox has no git credentials |
-| `git push` | host clone, after `sandbox import` | push is blocked from the sandbox |
+| clone / fetch a **private** repo | host, then `sandbox in` | the sandbox has no git credentials |
+| `git push` | host clone, after `sandbox out` | push is blocked from the sandbox |
 | `gh pr create`, reviews, CI status | host clone | `gh` isn't in the sandbox; `api.github.com` is read-only |
 | `npm` / `pip` / `cargo` installs | sandbox | registries are allowed read-only |
 | apt packages, other system tools | `sandbox/Dockerfile`, then `sandbox rebuild` | no root in the sandbox; Ubuntu mirrors aren't allowed |
@@ -33,29 +33,29 @@ Public repo, entirely inside the sandbox:
 git clone https://github.com/owner/repo.git /workspace/repo
 ```
 
-Private repo: clone on the host with your credentials, then `sandbox send` it. Host git runs
+Private repo: clone on the host with your credentials, then `sandbox in` it. Host git runs
 only in your clone; the bundle is streamed into the container, and git inside the sandbox
 clones from it.
 
 ```sh
 # host
 git clone git@github.com:org/repo.git ~/git/repo
-sandbox send ~/git/repo                 # -> /workspace/repo, current branch checked out
+sandbox in ~/git/repo                 # -> /workspace/repo, current branch checked out
 ```
 
-Inside the clone, `cd ~/git/repo && sandbox send` does the same.
+Inside the clone, `cd ~/git/repo && sandbox in` does the same.
 
 What goes in: `HEAD`, local branches and tags. Not stashes (they can hold uncommitted work)
-and not remote-tracking branches; to send only some, name them: `sandbox send ~/git/repo main
+and not remote-tracking branches; to copy in only some, name them: `sandbox in ~/git/repo main
 feature`. `--as NAME` picks another directory name under `/workspace`.
 
-To pull upstream changes into the sandbox later, send again. It only fetches: branches land
+To pull upstream changes into the sandbox later, run `sandbox in` again. It only fetches: branches land
 as `origin/*`, and the sandbox's working tree and local branches are untouched:
 
 ```sh
 # host
 git -C ~/git/repo pull --ff-only
-sandbox send ~/git/repo
+sandbox in ~/git/repo
 
 # sandbox
 cd /workspace/repo && git rebase origin/main
@@ -63,19 +63,19 @@ cd /workspace/repo && git rebase origin/main
 
 ## Commit, push, open a pull request
 
-The whole loop, run from inside your host clone (no REPO or CLONE needed there: `send`
+The whole loop, run from inside your host clone (no REPO or CLONE needed there: `in`
 records the sandbox repo in the clone's git config as `sandbox.repo`):
 
 ```sh
 # host
 cd ~/git/repo
-sandbox send                       # first time: -> /workspace/repo
+sandbox in                      # first time: -> /workspace/repo
 
 # sandbox
 git switch -c fu/DATA-123 && git commit -am "..."
 
 # host
-sandbox import --lazygit           # sandbox/fu/DATA-123 + local branch fu/DATA-123, then lazygit
+sandbox out --lazygit           # sandbox/fu/DATA-123 + local branch fu/DATA-123, then lazygit
 ```
 
 In lazygit, review the branch **without checking it out**: in the branches panel, `Enter` on
@@ -89,23 +89,23 @@ sandbox git-push fu/DATA-123       # shows the commits, asks, pushes to origin
 gh pr create --head fu/DATA-123 --fill
 ```
 
-**Review feedback:** commit the fix in the sandbox, then `sandbox import` again: the local
+**Review feedback:** commit the fix in the sandbox, then `sandbox out` again: the local
 branch is fast-forwarded, and lazygit shows the new commits. This is why reviewing without a
-checkout helps: import never moves a branch that is checked out (that would write the agent's
+checkout helps: `out` never moves a branch that is checked out (that would write the agent's
 files into your working tree, through the clone's filters such as Git LFS). If you did check
-it out, import prints the `git merge --ff-only` command to run after review.
+it out, `out` prints the `git merge --ff-only` command to run after review.
 
-**After the merge:** `git pull` on the host, then `sandbox send` to refresh `origin/*` in the
+**After the merge:** `git pull` on the host, then `sandbox in` to refresh `origin/*` in the
 sandbox, and start the next branch there from `origin/main`.
 
-### What import and git-push do
+### What out and git-push do
 
-`import` runs `git bundle create` in the container, streams the bundle to `bundles/`,
+`out` runs `git bundle create` in the container, streams the bundle to `bundles/`,
 verifies it, and fetches it into `refs/remotes/sandbox/*` of a clone you own outside
 `$SANDBOX_DIR`. It runs fsck, with hooks, fsmonitor and remote transports disabled. It shows
 the new commits and prints the `review:` and `push:` commands. It never pushes.
 
-Each imported branch also becomes a local branch of the same name: created if missing,
+Each branch brought out also becomes a local branch of the same name: created if missing,
 fast-forwarded if behind. Only refs move, never files: a branch checked out in any worktree is
 left alone, and so is one that has diverged.
 
@@ -120,9 +120,9 @@ else pushed; `git fetch`, review, retry), and it lists the remote commits it wou
 before asking. It never force-pushes the remote's default branch (`main`).
 
 Arguments: CLONE may be left out when you are inside it (any subdirectory); REPO may be left
-out once `send` or `import` has recorded it. From elsewhere: `sandbox import repo ~/git/repo`,
+out once `in` or `out` has recorded it. From elsewhere: `sandbox out repo ~/git/repo`,
 `sandbox git-push ~/git/repo fu/DATA-123`. For specific branches name REPO too:
-`sandbox import repo main feature`. `sandbox import --all` imports every branch that has commits
+`sandbox out repo main feature`. `sandbox out --all` brings out every branch that has commits
 not on the clone's remotes yet (handy when the agent worked on several branches, e.g. in
 worktrees); copies of `main` and leftover branches are skipped and listed. To verify and save a bundle without importing it, use
 `sandbox export repo [REF...]`. `sandbox check repo` scans for hooks and config, but the agent

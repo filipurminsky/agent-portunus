@@ -35,7 +35,7 @@ regression unless the user explicitly asked for it. Read
 | `policy/mode` | runtime state `log`/`strict` (missing/invalid = strict), written by the host, gitignored |
 | `policy/pin-window` | login window end (epoch s), written by `sandbox login`, gitignored |
 | `state/pins.json` | SHA-256 hashes of pinned AI credentials; proxy-only mount, gitignored |
-| `bin/sandbox` | host-side bash wrapper for everything (up, shell, mode, allow, denied, send, import, vm, ...); `vm_mounts` = what the Colima VM sees |
+| `bin/sandbox` | host-side bash wrapper for everything (up, shell, mode, allow, denied, in, out, git-push, vm, ...); `vm_mounts` = what the Colima VM sees |
 | `completions/_sandbox` | zsh completion; never runs git (reads dir names and ref files) |
 | `bin/selftest.sh` | `sandbox selftest [--modes]`: end-to-end checks of the running stack, audit log as oracle |
 | `logs/`, `ca/`, `bundles/` | audit log, proxy CA private key, exported git bundles; gitignored, never commit or print keys |

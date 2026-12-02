@@ -40,7 +40,7 @@ flowchart LR
 ## Recommended setup on macOS
 
 Use a dedicated Colima VM, keep egress in strict mode, and transfer commits with
-`sandbox send` and `sandbox import`. The VM limits the host directories available
+`sandbox in` and `sandbox out`. The VM limits the host directories available
 to the stack. Strict mode restricts outbound requests to the allowlist.
 
 ### Start and verify the sandbox
@@ -77,25 +77,25 @@ sandbox login close
 
 ### Work on a repository
 
-On the **host**, send a clone you own outside `~/sandbox`. Replace `~/git/repo`
+On the **host**, copy in a clone you own outside `~/sandbox`. Replace `~/git/repo`
 with its path and use its directory name in the commands below.
 
 ```sh
-sandbox send ~/git/repo
+sandbox in ~/git/repo
 sandbox shell
 ```
 
 In the **sandbox**, run `cd /workspace/repo`, start `claude` or `codex`, and
 commit the changes you want to bring back. Exit the CLI and shell.
 
-On the **host**, import the commits and run the review command it prints.
+On the **host**, bring the commits out and run the review command it prints.
 Inspect the changes, including CI and build scripts, before merging or pushing.
 
 ```sh
 cd ~/git/repo
-sandbox import --lazygit        # sandbox/feature + local branch feature, then opens lazygit
-sandbox import --all            # every sandbox branch with new commits (several branches)
-sandbox git-push feature        # or push from lazygit; shows the commits, asks, pushes
+sandbox out --lazygit        # sandbox/feature + local branch feature, then opens lazygit
+sandbox out --all            # every sandbox branch with new commits (several branches)
+sandbox git-push feature     # or push from lazygit; shows the commits, asks, pushes
 ```
 
 The full loop (review feedback, after the merge, shell completion) is in

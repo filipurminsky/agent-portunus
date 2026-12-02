@@ -42,10 +42,10 @@ _sandbox() {
     'down:stop everything'
     'vm:Colima VM'
     'rebuild:rebuild both images from scratch'
-    'send:send a host clone into the sandbox'
+    'in:copy a host clone into the sandbox'
+    'out:bring sandbox commits out into a host clone'
     'export:bundle a sandbox repo into bundles/'
-    'import:fetch a sandbox repo into a host clone'
-    'git-push:push an imported branch from a host clone'
+    'git-push:push a branch brought out from the sandbox'
     'check:scan a sandbox repo for hooks and config'
     'mode:show or switch the egress mode'
     'policy-check:validate the policy files'
@@ -67,11 +67,11 @@ _sandbox() {
   local -a args
   args=(${words[3,CURRENT-1]})
   case $cmd in
-    send)
+    in)
       if [[ $prev == --as ]]; then _message 'name in the sandbox'
       elif (( CURRENT == 3 )); then _alternative 'opts:option:(--as)' 'clones:host clone:_files -/'
       else _files -/; fi ;;
-    import)
+    out)
       args=(${args:#-l}); args=(${args:#--lazygit}); args=(${args:#-a}); args=(${args:#--all})
       if (( $#args == 0 )); then
         _alternative 'opts:option:(--all --lazygit)' 'repos:sandbox repo:_sandbox_repos' 'clones:host clone:_files -/'

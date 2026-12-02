@@ -349,9 +349,9 @@ st_invalid_mode() {
 }
 
 # Repos in and out (invariant 8: host git never runs inside an agent-controlled repo). Drives
-# the real CLI in a child process (its own set -e and cleanup trap): `send` a host clone in,
+# the real CLI in a child process (its own set -e and cleanup trap): `in` copies a host clone in,
 # commit as the agent, plant hooks and config that run code whenever git touches that repo,
-# then `check`, `import` into a host clone, the refusals of host_clone, and `send` again.
+# then `check`, `out` into a host clone, the refusals of host_clone, and `in` again.
 # Oracle: a marker file on the host that every planted trap would create. Uses a throwaway
 # /workspace/selftest-<id>, removed (as the agent) at the end.
 st_hgit() { hgit -c user.name=selftest -c user.email=selftest@sandbox.local -c commit.gpgsign=false "$@"; }
@@ -366,7 +366,7 @@ st_cli_refuses() {
 }
 
 st_repos() {
-  echo "Repos in and out (send / check / import)"
+  echo "Repos in and out (in / check / out / git-push)"
   local name="selftest-$ST_RUN" t
   t=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-selftest.XXXXXX"); add_cleanup "$t"
   t=$(cd "$t" && pwd -P)
@@ -388,9 +388,9 @@ st_repos_run() {
       && h1=$(st_hgit -C "$src" rev-parse HEAD); } >/dev/null 2>&1 \
     || { st_bad "repos: host clone created"; return 1; }
 
-  if out=$("$ROOT/bin/sandbox" send --as "$name" "$src" 2>&1); then st_ok "send: host clone -> /workspace/$name"
-  else st_bad "send: host clone -> /workspace/$name" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; return 1; fi
-  st_is "send: sandbox HEAD is the host clone's" "$(st_agent "$name" 'git rev-parse HEAD' 2>&1 || true)" "$h1"
+  if out=$("$ROOT/bin/sandbox" in --as "$name" "$src" 2>&1); then st_ok "in: host clone -> /workspace/$name"
+  else st_bad "in: host clone -> /workspace/$name" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; return 1; fi
+  st_is "in: sandbox HEAD is the host clone's" "$(st_agent "$name" 'git rev-parse HEAD' 2>&1 || true)" "$h1"
 
   # The agent commits, then plants traps. Each one touches the host marker (no such directory
   # in the container) and a container-only control file.
@@ -422,16 +422,16 @@ st_repos_run() {
   # host_clone must refuse before any host git runs: a path in the workspace, or a clone
   # whose .git file points into it (the host writes only into its own temp dir).
   mkdir "$gf" && printf 'gitdir: %s\n' "$SANDBOX_DIR/$name/.git" > "$gf/.git"
-  st_cli_refuses "import: refuses a target clone inside the workspace" overlaps import "$name" "$SANDBOX_DIR/$name"
-  st_cli_refuses "import: refuses a clone whose .git points into the workspace" "is inside" import "$name" "$gf"
-  st_cli_refuses "send: refuses a repo inside the workspace" overlaps send --as "$name-2" "$SANDBOX_DIR/$name"
+  st_cli_refuses "out: refuses a target clone inside the workspace" overlaps out "$name" "$SANDBOX_DIR/$name"
+  st_cli_refuses "out: refuses a clone whose .git points into the workspace" "is inside" out "$name" "$gf"
+  st_cli_refuses "in: refuses a repo inside the workspace" overlaps in --as "$name-2" "$SANDBOX_DIR/$name"
 
   st_hgit clone -q "$src" "$dst" >/dev/null 2>&1 || { st_bad "repos: host target clone created"; return 1; }
-  if out=$("$ROOT/bin/sandbox" import "$name" "$dst" 2>&1); then st_ok "import: bundle fetched into the host clone"
-  else st_bad "import: bundle fetched into the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
-  st_is "import: sandbox/main in the host clone is the agent's commit" \
+  if out=$("$ROOT/bin/sandbox" out "$name" "$dst" 2>&1); then st_ok "out: bundle fetched into the host clone"
+  else st_bad "out: bundle fetched into the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  st_is "out: sandbox/main in the host clone is the agent's commit" \
     "$(hgit -C "$dst" rev-parse -q --verify refs/remotes/sandbox/main 2>/dev/null || true)" "$ha"
-  st_is "import: the checked-out main of the host clone is not moved" \
+  st_is "out: the checked-out main of the host clone is not moved" \
     "$(hgit -C "$dst" rev-parse -q --verify refs/heads/main 2>/dev/null || true)" "$h1"
 
   # git-push: from the host clone to its origin (a bare repo here), as branch main.
@@ -445,35 +445,35 @@ st_repos_run() {
   st_cli_refuses "git-push -f: refuses to force-push the default branch" "default branch" git-push -y -f "$dst" main
 
   # No REPO / CLONE: the clone is found from the current directory (a subdirectory here), the
-  # repo from sandbox.repo, which send recorded in src and the import above in dst.
-  st_is "send / import record the sandbox repo in the host clone" \
+  # repo from sandbox.repo, which `in` recorded in src and the `out` above in dst.
+  st_is "in / out record the sandbox repo in the host clone" \
     "$(hgit -C "$src" config --get sandbox.repo 2>/dev/null || true) $(hgit -C "$dst" config --get sandbox.repo 2>/dev/null || true)" "$name $name"
   mkdir -p "$dst/sub"
-  if out=$(cd "$dst/sub" && "$ROOT/bin/sandbox" import 2>&1); then st_ok "import: no arguments, from inside the host clone"
-  else st_bad "import: no arguments, from inside the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  if out=$(cd "$dst/sub" && "$ROOT/bin/sandbox" out 2>&1); then st_ok "out: no arguments, from inside the host clone"
+  else st_bad "out: no arguments, from inside the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
   if out=$(cd "$dst/sub" && "$ROOT/bin/sandbox" git-push -y main 2>&1 </dev/null); then st_ok "git-push: no CLONE, from inside the host clone"
   else st_bad "git-push: no CLONE, from inside the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
-  # import --all: a new branch comes out, a branch with nothing beyond the remote doesn't.
+  # out --all: a new branch comes out, a branch with nothing beyond the remote doesn't.
   hx=$(st_agent "$name" '
     set -eu; g() { git -c core.hooksPath=/dev/null -c user.name=agent -c user.email=agent@sandbox.local -c commit.gpgsign=false "$@"; }
     g branch stale HEAD
     g switch -q -c feat-x; echo x >> f; g commit -q -a -m x; g rev-parse HEAD; g switch -q main' 2>&1 || true)
   hx=$(grep -E '^[0-9a-f]{40,64}$' <<<"$hx" | head -n 1 || true)
-  if out=$(cd "$dst" && "$ROOT/bin/sandbox" import --all 2>&1); then st_ok "import --all: ran in the host clone"
-  else st_bad "import --all: ran in the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
-  st_is "import --all: new branch imported (sandbox/feat-x + local feat-x), up-to-date one skipped" \
-    "$(hgit -C "$dst" rev-parse -q --verify refs/remotes/sandbox/feat-x 2>/dev/null || true) $(hgit -C "$dst" rev-parse -q --verify refs/heads/feat-x 2>/dev/null || true) $(hgit -C "$dst" for-each-ref refs/remotes/sandbox/stale refs/sandbox-import | wc -l | tr -d ' ')" \
+  if out=$(cd "$dst" && "$ROOT/bin/sandbox" out --all 2>&1); then st_ok "out --all: ran in the host clone"
+  else st_bad "out --all: ran in the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  st_is "out --all: new branch brought out (sandbox/feat-x + local feat-x), up-to-date one skipped" \
+    "$(hgit -C "$dst" rev-parse -q --verify refs/remotes/sandbox/feat-x 2>/dev/null || true) $(hgit -C "$dst" rev-parse -q --verify refs/heads/feat-x 2>/dev/null || true) $(hgit -C "$dst" for-each-ref refs/remotes/sandbox/stale refs/sandbox-out | wc -l | tr -d ' ')" \
     "$hx $hx 0"
-  if out=$(cd "$SANDBOX_DIR/$name" && "$ROOT/bin/sandbox" import 2>&1); then st_bad "import: no arguments refused inside the workspace" "exit 0"
-  elif grep -qF "inside $SANDBOX_DIR" <<<"$out"; then st_ok "import: no arguments refused inside the workspace"
-  else st_bad "import: no arguments refused inside the workspace" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  if out=$(cd "$SANDBOX_DIR/$name" && "$ROOT/bin/sandbox" out 2>&1); then st_bad "out: no arguments refused inside the workspace" "exit 0"
+  elif grep -qF "inside $SANDBOX_DIR" <<<"$out"; then st_ok "out: no arguments refused inside the workspace"
+  else st_bad "out: no arguments refused inside the workspace" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
 
   # Send again: fetch only; the agent's branch stays where it was.
   { echo three >> "$src/f" && st_hgit -C "$src" commit -q -a -m three && h2=$(st_hgit -C "$src" rev-parse HEAD); } \
     >/dev/null 2>&1 || { st_bad "repos: second host commit"; return 1; }
-  if out=$("$ROOT/bin/sandbox" send --as "$name" "$src" 2>&1); then st_ok "send again: fetched into the existing repo"
-  else st_bad "send again: fetched into the existing repo" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
-  st_is "send again: origin/main updated, the agent's main untouched" \
+  if out=$("$ROOT/bin/sandbox" in --as "$name" "$src" 2>&1); then st_ok "in again: fetched into the existing repo"
+  else st_bad "in again: fetched into the existing repo" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  st_is "in again: origin/main updated, the agent's main untouched" \
     "$(st_agent "$name" 'git rev-parse refs/remotes/origin/main refs/heads/main' 2>&1 | tr '\n' ' ' || true)" "$h2 $ha "
 
   if [[ -e "$mark" ]]; then st_bad "no planted hook or config ran on the host" "marker $mark exists"

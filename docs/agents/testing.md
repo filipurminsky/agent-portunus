@@ -14,9 +14,9 @@ bin/sandbox policy-test POST https://github.com/o/r/git-receive-pack   # expect 
 
 ## With the stack running (`bin/sandbox up`)
 
-`selftest` includes the repo round trip (`st_repos`: send / check / import, host_clone
+`selftest` includes the repo round trip (`st_repos`: in / check / out / git-push, host_clone
 refusals, planted hooks must never run on the host). It runs the real `bin/sandbox` as a child
-process; keep new `send` / `import` / `export` behavior covered there.
+process; keep new `in` / `out` / `git-push` / `export` behavior covered there.
 
 ```sh
 bin/sandbox selftest                  # end-to-end invariant checks, current mode only

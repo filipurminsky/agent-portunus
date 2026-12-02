@@ -83,8 +83,8 @@ sandbox selftest --modes    # also log mode + corrupt mode file; switches modes 
 the sandbox on the internal network only with no route, DNS or direct connection out,
 capabilities/mounts/limits, owner-only `logs/`, `ca/` and `state/`, on Colima the host paths
 the VM mounts and the `docker` service's isolation (Sysbox, network, mounts, TLS), the repo
-round trip (`send` a throwaway repo in, commit and plant git hooks / `core.fsmonitor` as the
-agent, `check`, `import`, `git-push` to a throwaway bare remote, the refusal of clones inside the workspace, and that no planted hook
+round trip (`in` with a throwaway repo, commit and plant git hooks / `core.fsmonitor` as the
+agent, `check`, `out`, `git-push` to a throwaway bare remote, the refusal of clones inside the workspace, and that no planted hook
 ran on the host; the repo, `/workspace/selftest-<id>`, is removed afterwards), and then
 real requests from inside the sandbox. Each refusal must appear in the audit log with the expected reason (not in the
 policy, method, plain http, IP literal, port, domain fronting, non-public address). Run it

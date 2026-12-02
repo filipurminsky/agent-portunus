@@ -576,7 +576,7 @@ check_repo() {
     done <<< "$names"
   done
   echo "Advisory only: the agent can change the repo right after this check. Don't run host git in"
-  echo "\$SANDBOX_DIR; move commits out with: sandbox import REPO CLONE"
+  echo "\$SANDBOX_DIR; move commits out with: sandbox out REPO CLONE"
   return $bad
 }
 
@@ -661,7 +661,7 @@ cwd_clone() {
   host_clone "$d"
 }
 
-# The sandbox repo (path under SANDBOX_DIR) recorded in host clone $1 by send / import, in its
+# The sandbox repo (path under SANDBOX_DIR) recorded in host clone $1 by `in` / `out`, in its
 # own git config (sandbox.repo): the clone is host-owned, the agent can't change it.
 REPO_RE='^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$'
 recorded_repo() {
@@ -679,8 +679,8 @@ record_repo() {
 # Export, then fetch the bundle's branches into refs/remotes/sandbox/* of a clone the user
 # made on the host, and create / fast-forward local branches. Nothing is pushed: the user
 # reviews and pushes from the clone. REPO and CLONE are optional (see usage()).
-import_bundle() {
-  local usage="usage: sandbox import [--all] [--lazygit] [REPO] [CLONE] [REF...]"
+repo_out() {
+  local usage="usage: sandbox out [--all] [--lazygit] [REPO] [CLONE] [REF...]"
   local c rel lg="" all="" heads keep skip b n lb up base remote IFS
   while [[ "${1:-}" == -* ]]; do
     case "$1" in -l|--lazygit) lg=1 ;; -a|--all) all=1 ;; *) die "$usage" ;; esac
@@ -692,7 +692,7 @@ import_bundle() {
   else cwd_clone; rel=""; fi
   c="$HOST_CLONE"
   if [[ -z "$rel" ]]; then
-    rel=$(recorded_repo "$c") || die "No sandbox repo recorded for $c (sandbox send records it).
+    rel=$(recorded_repo "$c") || die "No sandbox repo recorded for $c (sandbox in records it).
 $usage"
   fi
 
@@ -713,17 +713,17 @@ $usage"
     # remote-tracking ref of the clone has (sandbox/* aside): the agent's new work, not copies
     # of main or leftover worktree branches. refs/remotes/sandbox/* of the others is untouched.
     hgit -C "$c" fetch -q --no-recurse-submodules --no-tags --no-write-fetch-head \
-      "$BUNDLE" '+refs/heads/*:refs/sandbox-import/*' || { rm -f "$BUNDLE"; die "Fetch from the bundle failed (bundle deleted)."; }
+      "$BUNDLE" '+refs/heads/*:refs/sandbox-out/*' || { rm -f "$BUNDLE"; die "Fetch from the bundle failed (bundle deleted)."; }
     keep="" skip=""
     IFS=$'\n'; set -f
     for b in $heads; do
-      n=$(hgit -C "$c" rev-list --count "refs/sandbox-import/$b" --not --exclude='refs/remotes/sandbox/*' --remotes)
+      n=$(hgit -C "$c" rev-list --count "refs/sandbox-out/$b" --not --exclude='refs/remotes/sandbox/*' --remotes)
       if [[ "$n" -gt 0 ]]; then
-        hgit -C "$c" update-ref -m "sandbox import --all" "refs/remotes/sandbox/$b" "refs/sandbox-import/$b"
+        hgit -C "$c" update-ref -m "sandbox out --all" "refs/remotes/sandbox/$b" "refs/sandbox-out/$b"
         keep="$keep$b"$'\n'
       else skip="$skip$b"$'\n'; fi
     done
-    hgit -C "$c" for-each-ref --format='delete %(refname)' refs/sandbox-import | hgit -C "$c" update-ref --stdin
+    hgit -C "$c" for-each-ref --format='delete %(refname)' refs/sandbox-out | hgit -C "$c" update-ref --stdin
     IFS=$' \t\n'; set +f
     if [[ -n "$skip" ]]; then
       echo
@@ -780,19 +780,19 @@ local_branch() {
     return 0
   fi
   if ! old=$(hgit -C "$c" rev-parse -q --verify "refs/heads/$b"); then
-    hgit -C "$c" update-ref -m "sandbox import" "refs/heads/$b" "$new" "" \
+    hgit -C "$c" update-ref -m "sandbox out" "refs/heads/$b" "$new" "" \
       && echo "  local:   created branch $b"
   elif [[ "$old" == "$new" ]]; then
     echo "  local:   $b already there"
   elif hgit -C "$c" merge-base --is-ancestor "$old" "$new"; then
-    hgit -C "$c" update-ref -m "sandbox import" "refs/heads/$b" "$new" "$old" \
+    hgit -C "$c" update-ref -m "sandbox out" "refs/heads/$b" "$new" "$old" \
       && echo "  local:   fast-forwarded $b"
   else
     echo "  local:   $b has diverged from sandbox/$b, not moved"
   fi
 }
 
-# Push refs/remotes/sandbox/B (from `import`) of a host clone to its remote as branch B, after
+# Push refs/remotes/sandbox/B (from `out`) of a host clone to its remote as branch B, after
 # showing what goes out and asking. Runs the user's own git in the user's own clone (their
 # remote, credentials and hooks); a plain push, so a non-fast-forward is refused by the remote.
 git_push() {
@@ -806,7 +806,7 @@ git_push() {
   if [[ $# -eq 0 ]]; then
     n=$(hgit -C "$c" for-each-ref --format='%(refname)' refs/remotes/sandbox \
           | grep -vxF refs/remotes/sandbox/HEAD | sed 's|^refs/remotes/sandbox/||' || true)
-    [[ -n "$n" ]] || die "No sandbox/* branches in $c (run sandbox import first)."
+    [[ -n "$n" ]] || die "No sandbox/* branches in $c (run sandbox out first)."
     [[ "$n" != *$'\n'* ]] || die "Several sandbox/* branches in $c; name the ones to push:
 $(printf '%s\n' "$n" | sanitize | sed 's/^/  /')"
     set -- "$n"
@@ -814,7 +814,7 @@ $(printf '%s\n' "$n" | sanitize | sed 's/^/  /')"
   for b in "$@"; do
     ref="refs/remotes/sandbox/$b"
     hgit check-ref-format "refs/heads/$b" && hgit -C "$c" rev-parse -q --verify "$ref^{commit}" >/dev/null \
-      || die "No branch sandbox/$(printf '%s' "$b" | sanitize) in $c (run sandbox import first)."
+      || die "No branch sandbox/$(printf '%s' "$b" | sanitize) in $c (run sandbox out first)."
     remote=$(hgit -C "$c" config --get "branch.$b.remote" || true)
     case "$remote" in ""|.|sandbox) remote=origin ;; esac
     hgit -C "$c" remote get-url "$remote" >/dev/null 2>&1 || die "$c has no remote '$remote'."
@@ -870,12 +870,12 @@ $(printf '%s\n' "$n" | sanitize | sed 's/^/  /')"
 # host_clone). The bundle is streamed into the container over stdin, never written into
 # SANDBOX_DIR by the host (the agent could plant a symlink there). Default refs: HEAD, local
 # branches and tags; not --all, which would include refs/stash (uncommitted work) and remotes.
-send_repo() {
-  local usage="usage: sandbox send [--as NAME] [CLONE] [REF...]" name="" c t out first
+repo_in() {
+  local usage="usage: sandbox in [--as NAME] [CLONE] [REF...]" name="" c t out first
   if [[ "${1:-}" == --as ]]; then name="${2:?$usage}"; shift 2; fi
   if [[ $# -ge 1 ]] && is_clone "$1"; then host_clone "$1"; shift; else cwd_clone; fi
   c="$HOST_CLONE"
-  # Default: the name recorded by an earlier send / import (top-level ones only), else CLONE's.
+  # Default: the name recorded by an earlier `in` / `out` (top-level ones only), else CLONE's.
   if [[ -z "$name" ]]; then
     name=$(recorded_repo "$c" || true); [[ "$name" != */* ]] || name=""
     [[ -n "$name" ]] || name="${c##*/}"
@@ -921,7 +921,7 @@ send_repo() {
       [ "$first" = HEAD ] || [ -n "$first" ] \
         || first=$(git -C "$dest" for-each-ref --count=1 --format="%(refname:lstrip=3)" refs/remotes/origin/)
       if [ "$first" = HEAD ] || { [ -z "$first" ] && [ -n "$(git bundle list-heads "$b" HEAD)" ]; }; then
-        # HEAD only (e.g. `send CLONE HEAD`, or a detached HEAD): check it out detached.
+        # HEAD only (e.g. `in CLONE HEAD`, or a detached HEAD): check it out detached.
         git -C "$dest" fetch -q origin HEAD && git -C "$dest" checkout -q --detach FETCH_HEAD
       elif [ -n "$first" ]; then
         git -C "$dest" checkout -q "$first"
@@ -1110,19 +1110,20 @@ Usage: sandbox <command>
                 sandbox up proxy
 
 CLONE is a clone you own on the host; host git never runs inside \$SANDBOX_DIR. It may be
-left out when you are inside it. send / import record the sandbox repo in CLONE's git config
-(sandbox.repo), so later ones need no REPO: cd ~/git/repo && sandbox import
+left out when you are inside it. in / out record the sandbox repo in CLONE's git config
+(sandbox.repo), so later ones need no REPO: cd ~/git/repo && sandbox out
 
 Getting a repo in:
-  send [--as NAME] [CLONE] [REF...]
+  in [--as NAME] [CLONE] [REF...]
                 bundle CLONE (default: HEAD, local branches, tags; not stashes) and stream it
                 in: first time git clone into /workspace/NAME (NAME = recorded, else CLONE's
                 dir name), later git fetch there (branches as origin/*; your work in the
                 sandbox is untouched). Run it again after a merge to refresh origin/*
+                (to work inside the sandbox: shell)
 
 Getting commits out:
   export REPO [REF...]      git bundle of REFS (default: checked-out branch) -> bundles/
-  import [--all] [--lazygit] [REPO] [CLONE] [REF...]
+  out [--all] [--lazygit] [REPO] [CLONE] [REF...]
                 export, then fetch the bundle into CLONE as refs/remotes/sandbox/*, show the
                 new commits, and create the local branch of the same name or fast-forward it
                 (never one that is checked out). --all: every branch of REPO that has
@@ -1213,11 +1214,11 @@ case "$cmd" in
   rebuild) init; compose build --no-cache --pull && compose up -d --wait --remove-orphans ;;
   check)   check_repo "$@" && echo "OK: no hooks or risky config found (right now)." ;;
   export)  export_bundle "$@" ;;
-  import)  import_bundle "$@" ;;
-  send)    send_repo "$@" ;;
+  in)      repo_in "$@" ;;
+  out)     repo_out "$@" ;;
   git-push) git_push "$@" ;;
   push)    die "'sandbox push' was removed: host git must not run inside an agent-controlled repo.
-Use: sandbox import REPO CLONE, then sandbox git-push CLONE BRANCH (pushes from your host clone)" ;;
+Use: sandbox out REPO CLONE, then sandbox git-push CLONE BRANCH (pushes from your host clone)" ;;
   help|-h|--help) usage ;;
   *) usage; exit 1 ;;
 esac

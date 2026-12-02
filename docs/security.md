@@ -36,7 +36,7 @@
   the addon fails to load, the proxy exits instead of forwarding; its healthcheck passes only
   when a request to a private address is actually refused.
 - No SSH keys or git credentials: commits work, push does not. Repos go in with
-  `sandbox send` and commits come out with `sandbox import`, both as git bundles; host git
+  `sandbox in` and commits come out with `sandbox out`, both as git bundles; host git
   never runs inside `~/sandbox` (see [development workflow](workflows.md)).
 - If `/Library/Application Support/ClaudeCode/managed-settings.json` exists on the host
   (company policy), it is mounted into the sandbox so the same Claude Code policy applies.
@@ -200,7 +200,7 @@ cert), and all three are gitignored. The proxy rotates the log at 100 MB and kee
 ## Caveats
 
 1. **Host git is the escape hatch.** Don't run host git, or open host IDEs that run
-   git/tasks automatically, inside `$SANDBOX_DIR`; use `sandbox send` and `sandbox import`. `sandbox check` is
+   git/tasks automatically, inside `$SANDBOX_DIR`; use `sandbox in` and `sandbox out`. `sandbox check` is
    advisory: the agent can change the repo right after it runs. Review imported commits,
    including CI config, before pushing.
 2. Anything inside the sandbox is readable by the agent, including the Claude/Codex tokens in

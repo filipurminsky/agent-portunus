@@ -44,11 +44,11 @@ explicitly asked for it.
    sha256, CLI versions); upgrades are explicit ARG bumps.
 8. **Host git never runs inside an agent-controlled repo.** Changes leave the sandbox as a
    `git bundle` imported into a host-owned clone; `sandbox check` is advisory only. Repos
-   enter the same way (`sandbox send`): host git runs only in the host clone (`host_clone`
+   enter the same way (`sandbox in`): host git runs only in the host clone (`host_clone`
    checks it is outside `$SANDBOX_DIR`), and the bundle is streamed into the container over
    stdin. The host never writes into `$SANDBOX_DIR` (the agent could plant symlinks there).
    Default refs exclude `refs/stash` and remotes (no `--all`).
-   `import` moves only refs in the host clone (local branches: create or fast-forward, never
+   `out` moves only refs in the host clone (local branches: create or fast-forward, never
    one checked out in a worktree, never a checkout). `git-push` pushes from the host clone,
    asks first, never forces. A CLONE found from the current directory is located by walking
    up to `.git` by hand and still goes through `host_clone`. Shell completion never runs git.

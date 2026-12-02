@@ -8,7 +8,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 set -eu
 
-AGENT_PATH=/home/agent/.npm-global/bin:/home/agent/.local/bin:$PATH
+AGENT_PATH=/home/agent/.npm-global/bin:/home/agent/.local/bin:/home/agent/.cargo/bin:$PATH
 CA_SRC=/run/mitm-ca.pem
 CA_DST=/usr/local/share/ca-certificates/mitmproxy.crt   # root-owned dir, 755
 

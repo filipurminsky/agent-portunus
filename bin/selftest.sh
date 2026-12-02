@@ -82,7 +82,8 @@ st_hardening() {
   # Content, not image IDs: rebuilds yield new IDs that compose doesn't recreate for.
   # As the agent: never exec as root into the sandbox (agent-controlled binaries).
   out=$(compose exec -T -u agent sandbox sh -c 'sha256sum /usr/local/bin/entrypoint.sh /usr/local/bin/sync-dotfiles
-    PATH=/home/agent/.npm-global/bin:$PATH; claude --version; codex --version' </dev/null 2>&1 || true)
+    PATH=/home/agent/.npm-global/bin:/home/agent/.cargo/bin:$PATH; claude --version; codex --version
+    uv --version; rustup --version 2>/dev/null' </dev/null 2>&1 || true)
   for f in entrypoint.sh sync-dotfiles; do
     got=$(awk -v f="/usr/local/bin/$f" '$2 == f {print $1}' <<<"$out")
     st_is "sandbox: $f equals sandbox/$f" "$got" "$(shasum -a 256 "sandbox/$f" | cut -d' ' -f1)"
@@ -94,7 +95,7 @@ st_hardening() {
     "$(awk '$2 == "/etc/claude-code/CLAUDE.md" {print $1}' <<<"$got")" "$(shasum -a 256 sandbox/agent-instructions.md | cut -d' ' -f1)"
   st_is "sandbox: Codex AGENTS.md starts with the sandbox instructions" \
     "$(sed -n '2,3p' <<<"$got" | cut -c 1-20 | tr '\n' '|')" "<!-- sandbox:begin (|$(head -n 1 sandbox/agent-instructions.md | cut -c 1-20)|"
-  for f in CLAUDE_CODE_VERSION CODEX_VERSION; do
+  for f in CLAUDE_CODE_VERSION CODEX_VERSION UV_VERSION RUSTUP_VERSION; do
     want=$(sed -n "s/^ARG $f=//p" sandbox/Dockerfile)
     [[ -n "$want" ]] && grep -qF "$want" <<<"$out" && st_ok "sandbox: CLI version $f=$want" \
       || st_bad "sandbox: CLI version $f=$want" "rebuild: sandbox rebuild"

@@ -26,7 +26,11 @@ ARG TARGETARCH
 #   Neovim: sha256 = the "digest" of each release asset on GitHub
 #           (gh release view <tag> -R neovim/neovim --json assets)
 #   CLIs:   npm view @anthropic-ai/claude-code version; npm view @openai/codex version
-#   lazygit, delta, glow, ouch: sha256 = the "digest" of each release asset
+#   nvm:    gh release view -R nvm-sh/nvm; sha256 of the tag's source tarball:
+#           curl -fsSL https://github.com/nvm-sh/nvm/archive/refs/tags/<TAG>.tar.gz | shasum -a 256
+#   rustup: curl -fsSL https://static.rust-lang.org/rustup/release-stable.toml (version);
+#           sha256 = https://static.rust-lang.org/rustup/archive/<VER>/<TARGET>/rustup-init.sha256
+#   lazygit, delta, glow, ouch, uv: sha256 = the "digest" of each release asset
 #           (gh release view <tag> -R <repo> --json assets); versions match the host's where possible
 ARG NODE_VERSION=22.23.5-1nodesource1
 # NodeSource repo signing key ("NSolid <nsolid-gpg@nodesource.com>"), per nodesource/distributions
@@ -46,6 +50,14 @@ ARG GLOW_SHA256_ARM64=810c39f4691feb75e675a5f5f54b9fa091354e7599d9cf9c9fc9b97e47
 ARG OUCH_VERSION=0.8.3
 ARG OUCH_SHA256_AMD64=f0664cbb3bf8c5c781637da2c8bb86b4561a8709f7e10ddb1188150e68e619a7
 ARG OUCH_SHA256_ARM64=d3f856069f264a9f43128cd90491666a3344f1743f68a3f56ac8735072697a6f
+ARG NVM_VERSION=v0.41.0
+ARG NVM_SHA256=532560c9ecc6ef484279fcc1c600e9346537bc7913b891ffd0ec0caca5072694
+ARG UV_VERSION=0.13.12
+ARG UV_SHA256_AMD64=0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee
+ARG UV_SHA256_ARM64=33566e9a9736a658745e843cae59e9d749c46b370ec1a96394a1bbae4cfc64bc
+ARG RUSTUP_VERSION=1.29.3
+ARG RUSTUP_SHA256_AMD64=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+ARG RUSTUP_SHA256_ARM64=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
 ARG CLAUDE_CODE_VERSION=2.1.332
 ARG CODEX_VERSION=0.172.0
 ARG USER_UID=1000
@@ -102,7 +114,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       zoxide mediainfo 7zip poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# lazygit, delta, glow, ouch: release binaries, sha256-verified before extraction
+# lazygit, delta, glow, ouch, uv (+ uvx): release binaries, sha256-verified before extraction.
+# uv installs Pythons (`uv python install`) to ~/.local/share/uv and tools to ~/.local/bin.
 RUN set -eu; \
     case "$TARGETARCH" in \
       amd64) R=x86_64; G=x86_64; i=1 ;; \
@@ -133,7 +146,10 @@ RUN set -eu; \
       "$(pick "$GLOW_SHA256_AMD64" "$GLOW_SHA256_ARM64")" glow; \
     fetch "$gh/ouch-org/ouch/releases/download/${OUCH_VERSION}/ouch-${R}-unknown-linux-gnu.tar.gz" \
       "$(pick "$OUCH_SHA256_AMD64" "$OUCH_SHA256_ARM64")" ouch; \
-    for b in lazygit delta glow ouch; do "$b" --version >/dev/null; done
+    fetch "$gh/astral-sh/uv/releases/download/${UV_VERSION}/uv-${R}-unknown-linux-gnu.tar.gz" \
+      "$(pick "$UV_SHA256_AMD64" "$UV_SHA256_ARM64")" uv uvx; \
+    for b in lazygit delta glow ouch uv uvx; do "$b" --version >/dev/null; done; \
+    [ "$(uv --version | cut -d' ' -f2)" = "${UV_VERSION}" ]
 
 COPY --from=yazi /usr/local/bin/yazi /usr/local/bin/ya /usr/local/bin/
 RUN yazi --version && ya --version
@@ -148,6 +164,19 @@ COPY --from=docker:29.10.0-cli@sha256:34507eb5069d8be82c95dd3b6987d4250fd5fee49b
      /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 RUN docker --version && docker compose version
 
+# nvm, sha256-verified, root-owned so the pinned version is what runs. Node versions it
+# installs go to the agent's ~/.nvm (NVM_DIR); the image's Node stays the default.
+# Shell setup: nvm.bash (sourced from .bashrc).
+RUN set -eu; \
+    curl -fsSL -o /tmp/nvm.tar.gz "https://github.com/nvm-sh/nvm/archive/refs/tags/${NVM_VERSION}.tar.gz"; \
+    echo "${NVM_SHA256}  /tmp/nvm.tar.gz" | sha256sum -c -; \
+    mkdir -p /usr/local/share/nvm; \
+    tar -xzf /tmp/nvm.tar.gz -C /usr/local/share/nvm --strip-components=1 --no-same-owner \
+      --wildcards '*/nvm.sh' '*/nvm-exec' '*/bash_completion' '*/LICENSE.md'; \
+    rm /tmp/nvm.tar.gz; \
+    chmod -R go-w /usr/local/share/nvm; chmod 755 /usr/local/share/nvm/nvm-exec; \
+    [ "$(bash -c '. /usr/local/share/nvm/nvm.sh --no-use && nvm --version')" = "${NVM_VERSION#v}" ]
+
 # Non-root user (replace the stock "ubuntu" user)
 RUN userdel -r ubuntu 2>/dev/null || true \
     && (getent group "${USER_GID}" >/dev/null || groupadd -g "${USER_GID}" agent) \
@@ -160,10 +189,10 @@ WORKDIR /home/agent
 # `docker exec` without -u) can't be hijacked by a shim named like a system command.
 # entrypoint.sh resets PATH to system dirs only; agent shells prepend them via .bashrc.
 ENV NPM_CONFIG_PREFIX=/home/agent/.npm-global \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/agent/.npm-global/bin:/home/agent/.local/bin
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/agent/.npm-global/bin:/home/agent/.local/bin:/home/agent/.cargo/bin
 # Exact CLI versions. Install scripts are skipped; only claude-code's own postinstall
 # (copies the native binary from its platform package, no network) is run explicitly.
-RUN mkdir -p .npm-global .claude .codex .config .local/share/nvim .local/state .cache .history \
+RUN mkdir -p .nvm .npm-global .claude .codex .config .local/share/nvim .local/state .cache .history \
     && npm install -g --ignore-scripts \
          "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}" \
     && (cd .npm-global/lib/node_modules/@anthropic-ai/claude-code && node install.cjs) \
@@ -172,17 +201,37 @@ RUN mkdir -p .npm-global .claude .codex .config .local/share/nvim .local/state .
        sh -c 'claude --version && codex --version' \
     && rm -rf "$t" \
     && npm cache clean --force \
+    && ln -s /usr/local/share/nvm/nvm.sh /usr/local/share/nvm/nvm-exec .nvm/ \
     && git config --global user.name "${GIT_NAME}" \
     && git config --global user.email "${GIT_EMAIL}" \
     && git config --global init.defaultBranch main \
     && git config --global safe.directory '*' \
     && printf '%s\n' \
-       'export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"' \
+       'export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"' \
        'export EDITOR=nvim VISUAL=nvim' \
        'export HISTFILE="$HOME/.history/bash_history" HISTSIZE=100000 HISTFILESIZE=100000' \
        'shopt -s histappend; PROMPT_COMMAND="history -a${PROMPT_COMMAND:+; $PROMPT_COMMAND}"' \
        "alias vim=nvim" \
+       '. /etc/sandbox/nvm.bash' \
        'PS1="\[\e[33m\][sandbox]\[\e[0m\] \w \$ "' >> .bashrc
+
+# rustup (sha256-verified rustup-init) in ~/.cargo + ~/.rustup, no toolchain: the agent picks
+# one (`rustup default stable`, rust-toolchain.toml), downloaded from static.rust-lang.org.
+# Self-update off, so rustup stays at the pinned version.
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) T=x86_64-unknown-linux-gnu;  SUM="$RUSTUP_SHA256_AMD64" ;; \
+      arm64) T=aarch64-unknown-linux-gnu; SUM="$RUSTUP_SHA256_ARM64" ;; \
+      *) echo "unsupported $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    d="$(mktemp -d)"; \
+    curl -fsSL -o "$d/rustup-init" "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${T}/rustup-init"; \
+    echo "${SUM}  $d/rustup-init" | sha256sum -c -; \
+    chmod 755 "$d/rustup-init"; \
+    "$d/rustup-init" -y --no-modify-path --default-toolchain none --profile default; \
+    rm -rf "$d"; \
+    rustup set auto-self-update disable; \
+    [ "$(rustup --version 2>/dev/null | cut -d' ' -f2)" = "${RUSTUP_VERSION}" ]
 
 # The host's diff settings that lazygit's config relies on (delta options from ~/.gitconfig;
 # ~/.gitconfig itself is never copied: it can hold credentials and includes).
@@ -211,8 +260,9 @@ COPY sync-dotfiles /usr/local/bin/sync-dotfiles
 # into $CODEX_HOME/AGENTS.md (agent-writable volume) on every start.
 COPY agent-instructions.md /etc/claude-code/CLAUDE.md
 COPY agent-instructions.md /etc/sandbox/AGENTS.md
+COPY nvm.bash /etc/sandbox/nvm.bash
 RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/sync-dotfiles \
-    && chmod 644 /etc/claude-code/CLAUDE.md /etc/sandbox/AGENTS.md
+    && chmod 644 /etc/claude-code/CLAUDE.md /etc/sandbox/AGENTS.md /etc/sandbox/nvm.bash
 
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

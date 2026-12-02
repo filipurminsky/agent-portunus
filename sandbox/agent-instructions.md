@@ -35,6 +35,11 @@ whatever you try, and there is no workaround to find.
 
 - No root: no `sudo`, no `apt`. Ask the user for system packages (they go in the image).
   User-level installs work: npm, pip / uv, cargo, and tools in `~/.local/bin`.
+- Other Node versions: `nvm install <version>` / `nvm use` (downloads from nodejs.org). The
+  image's Node is the default; `nvm use system` goes back to it.
+- Python versions and tools: `uv` (`uv python install 3.12`, `uv venv`, `uvx <tool>`).
+- Rust: `rustup` is installed without a toolchain; run `rustup default stable` (or let a
+  `rust-toolchain.toml` pick one). Don't run `rustup self update`.
 - Claude Code and Codex are installed at pinned versions; don't reinstall or update them.
 - Docker, where available, is a separate daemon of its own: image pulls work only from
   registries the policy allows, and `docker build` steps that download things usually fail.

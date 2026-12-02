@@ -95,7 +95,7 @@ reachable and in the strict phase open WebSockets are cut, so don't run it mid-t
 
 ## Rebuilds and upgrades
 
-Versions are pinned: `sandbox/Dockerfile` (Ubuntu digest, Node, Neovim + sha256, Claude Code,
+Versions are pinned: `sandbox/Dockerfile` (Ubuntu digest, Node, Neovim + sha256, nvm, uv and rustup + sha256, Claude Code,
 Codex, the Docker CLI image digest), `proxy/Dockerfile` (mitmproxy digest),
 `docker-compose.dind.yml` (Docker daemon image digest) and `bin/sandbox` (Sysbox version +
 sha256). To upgrade, bump them (lookup commands are in the comments), then `sandbox rebuild`.

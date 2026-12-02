@@ -41,7 +41,7 @@ explicitly asked for it.
    runs as root with a root-owned `PATH` only; agent bin dirs are added after `gosu`. Don't
    `exec` as root into the sandbox. The proxy runs read-only, non-root, caps SETUID/SETGID
    only. Build inputs are pinned (base digest, NodeSource key fingerprint + version, Neovim
-   sha256, CLI versions); upgrades are explicit ARG bumps.
+   sha256, nvm / uv / rustup sha256, CLI versions); upgrades are explicit ARG bumps.
 8. **Host git never runs inside an agent-controlled repo.** Changes leave the sandbox as a
    `git bundle` imported into a host-owned clone; `sandbox check` is advisory only. Repos
    enter the same way (`sandbox in`): host git runs only in the host clone (`host_clone`

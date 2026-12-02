@@ -360,7 +360,8 @@ st_agent() { local repo="$1" s="$2"; shift 2; compose exec -T -u agent -w "/work
 # st_cli_refuses NAME WANT ARGS...: `sandbox ARGS` must fail with WANT in its output.
 st_cli_refuses() {
   local name="$1" want="$2" out; shift 2
-  if out=$("$ROOT/bin/sandbox" "$@" 2>&1); then st_bad "$name" "exit 0"
+  # stdin from /dev/null: from a terminal, a prompt (git-push without -y) would wait unseen.
+  if out=$("$ROOT/bin/sandbox" "$@" 2>&1 </dev/null); then st_bad "$name" "exit 0"
   elif grep -qF -- "$want" <<<"$out"; then st_ok "$name"
   else st_bad "$name" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
 }

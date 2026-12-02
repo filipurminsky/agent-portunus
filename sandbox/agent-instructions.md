@@ -12,10 +12,13 @@ whatever you try, and there is no workaround to find.
   strict mode (the default) only listed hosts work, and mostly read-only: package registries
   (npm, PyPI, crates.io, Maven Central, ...), GitHub reads, documentation sites, the AI APIs.
   Hosts on private networks and IP literals are always refused.
-- **Refused request:** connection refused at connect time, or a 403 that names the reason.
-  Don't look for another way round (other mirrors, install scripts, other hosts, probing
-  which hosts work). Tell the user which host and why you need it: they can allow it with
-  `sandbox allow HOST` on their side.
+- **Network egress is allowlisted.** A refused request fails at connect time, or with a 403
+  that names the reason. Don't look for another way round (other mirrors, install scripts,
+  other hosts, probing which hosts work).
+- **If you truly believe something is blocked that should not be, report it loudly:** say so
+  prominently in your reply, not in passing, with the host, the method and path if you have
+  them, and why the task needs it. The allowlist will be adjusted (`sandbox allow HOST` on
+  the user's side). Then continue with what you can do, or stop if the task can't proceed.
 
 ## git and GitHub
 

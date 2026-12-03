@@ -10,7 +10,9 @@ explicitly asked for it.
    lazygit's `state.yml`); nothing that names remote systems, host paths or holds credentials
    (`~/.gitconfig`, `vfs.toml`, `state.yml`). Filter at the bind mount, not in `sync-dotfiles`:
    the mount itself is readable by the agent. Only the CA *public*
-   cert goes into the sandbox.
+   cert goes into the sandbox. `/workspace` is a project-scoped named volume by default,
+   with the local driver and no bind options. Only explicit `SANDBOX_WORKSPACE=bind`
+   may mount the validated host workspace directory. The agent must never select the mode.
 2. **Network:** the sandbox service is on `internal` only. Don't add `egress`, `ports`,
    `network_mode: host`, or `extra_hosts` to it.
 3. **Non-public IP block is always on**, in every mode, and the policy file can't override
@@ -65,6 +67,8 @@ explicitly asked for it.
    enter the same way (`sandbox in`): host git runs only in the host clone (`host_clone`
    checks it is outside `$SANDBOX_DIR`), and the bundle is streamed into the container over
    stdin. The host never writes into `$SANDBOX_DIR` (the agent could plant symlinks there).
+   Volume-mode repo paths are validated and resolved inside the container as the agent;
+   `check` also runs there, and remains advisory. Do not expose the volume on the host.
    Default refs exclude `refs/stash` and remotes (no `--all`).
    `out` moves only refs in the host clone (local branches: create or fast-forward, never
    one checked out in a worktree, never a checkout). `git-push` pushes from the host clone,
@@ -131,12 +135,14 @@ explicitly asked for it.
 13. **Docker inside the sandbox** (`docker-compose.dind.yml`): a separate daemon in the
     `docker` service, which runs only with `runtime: sysbox-runc`. Never `privileged`, and no
     privileged fallback when Sysbox is missing (then the file isn't used at all). `internal`
-    network only, no `ports`. Bind mounts: `/workspace` and the CA public cert, nothing else
+    network only, no `ports`. Same workspace volume as the sandbox (or same explicit bind),
+    plus the CA public cert, nothing else
     (no host Docker socket). API on TLS :2376 with client certs only; the TLS CA key stays in
     `docker-certs-ca` (this service only), the sandbox gets only `docker-certs-client`
     read-only. The sandbox itself still has no socket, no caps, nothing new.
 14. **Colima VM** (`sandbox vm`): the VM mounts only `vm_mounts` in `bin/sandbox`: the
-    workspace and `ca/`, `logs/`, `state/` writable, everything else read-only. Never `~`, an
+    `ca/`, `logs/`, `state/` writable (workspace only in explicit bind mode), everything
+    else read-only. Never `~`, an
     ancestor of it, or the checkout root (a VM escape could rewrite `bin/sandbox`, which the
     host runs). `autoActivate: false` (don't take over the user's Docker context),
     `portForwarder: none`, no SSH agent forwarding. A new bind mount in compose needs a

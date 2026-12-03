@@ -96,6 +96,10 @@ _sandbox() {
     mode) if (( CURRENT == 3 )); then _values 'mode' strict log
           elif [[ $words[3] == log ]] && (( CURRENT == 4 )); then _values 'duration' 30m 1h 2h 1d forever; fi ;;
     shell-init) (( CURRENT == 3 )) && _values 'shell' zsh bash ;;
+    shell) if (( CURRENT == 3 )); then _values 'option' --repo
+           elif [[ $words[3] == --repo ]] && (( CURRENT == 4 )); then _files -/; fi ;;
+    allow) if (( CURRENT == 3 )); then _message 'host or --for'
+           elif [[ $words[3] == --for ]] && (( CURRENT == 4 )); then _values 'duration' 30m 1h 2h 1d; fi ;;
     selftest) (( CURRENT == 3 )) && _values 'option' --modes ;;
     vm) (( CURRENT == 3 )) && _values 'vm command' start stop status delete ;;
     up) _values -w 'service' proxy sandbox docker ;;

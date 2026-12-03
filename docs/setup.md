@@ -19,7 +19,7 @@ Why it is stricter than Docker Desktop:
 
 - **The VM itself sees only what the stack mounts:** `~/sandbox` (or your `SANDBOX_DIR`) and
   this checkout's `ca/`, `logs/`, `state/` read-write; `policy/`, `proxy/` and your nvim, tmux,
-  lazygit, yazi config dirs read-only; the managed-settings dir if present. Not your home
+  lazygit, yazi, tmux-which-key config dirs read-only; the managed-settings dir if present. Not your home
   folder, not the rest of this checkout (so an escape into the VM can't rewrite
   `bin/sandbox`). Docker Desktop's file sharing only limits what containers can mount. One
   gap: VM mounts are whole directories, so the VM sees all of `~/.config/yazi` (including
@@ -49,7 +49,8 @@ Settings → Resources → File sharing to what this project mounts:
 - `~/sandbox` (or your `SANDBOX_DIR`)
 - this checkout's `ca/`, `policy/`, `logs/`, `state/` and `proxy/` (build contexts are sent by
   the Docker client and need no sharing)
-- `~/.config/nvim`, `~/.config/tmux`, `~/.config/lazygit`, `~/.config/yazi`
+- `~/.config/nvim`, `~/.config/tmux`, `~/.config/lazygit`, `~/.config/yazi`,
+  `~/.config/tmux-which-key` (if you use the tmux-which-key plugin)
 - `/Library/Application Support/ClaudeCode`, only if your company installs managed settings
 
 Remove `/Users`, plus `/Volumes` and `/private` unless other projects need them. Then

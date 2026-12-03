@@ -1,11 +1,30 @@
 #!/bin/sh
-# push-help [BRANCH...]: the commands the user runs on their computer to bring branches of
-# this repository out of the sandbox and push them (sandbox out / git-push). Default: the
-# branch checked out here. Run it inside the repository (or one of its worktrees); the agent
-# copies the output into its reply. Prints only; changes nothing.
+# push-help [BRANCH...]: the commands the user runs on their computer, from inside their own
+# clone, to bring branches of this repository out of the sandbox (sandbox out) and, when the
+# task includes publishing, push them (sandbox git-push). Default: the branch checked out
+# here. Run it inside the repository (or one of its worktrees); the agent copies the output
+# into its reply. Prints only; changes nothing. Every name is printed as a quoted shell word,
+# so the commands are safe to paste whatever the repository path or branch names contain.
 set -eu
 
 die() { echo "push-help: $*" >&2; exit 1; }
+
+# q WORD: WORD as one shell word. Plain words stay as they are; anything else is single-quoted
+# (with ' written as '\''), so no character in it is special to the user's shell.
+q() {
+  case "$1" in
+    '' | *[!A-Za-z0-9_./:@%+=,-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# Names with control characters (newline, escape, ...) can't be shown safely: refuse them.
+nl='
+'
+cr=$(printf '\r')
+plain() {
+  case "$1" in *"$nl"* | *"$cr"* | *[[:cntrl:]]*) return 1 ;; esac
+}
 
 git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
 common=$(git rev-parse --path-format=absolute --git-common-dir)
@@ -17,6 +36,8 @@ case "$top" in
   /workspace/?*) repo=${top#/workspace/} ;;
   *) die "$top is outside /workspace: the user can't bring it out. Work in a repository under /workspace." ;;
 esac
+plain "$repo" || die "the repository path contains control characters: rename the directory"
+case "$repo" in -*) die "the repository directory starts with '-': rename it" ;; esac
 
 if [ $# -eq 0 ]; then
   b=$(git symbolic-ref -q --short HEAD) || die "HEAD is detached: commit on a branch first (git switch -c NAME)"
@@ -27,13 +48,15 @@ default=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || tr
 default=${default#origin/}
 [ -n "$default" ] || default=main
 
-warn="" branches=""
+warn="" outargs="" pushes=""
 for b in "$@"; do
   b=${b#refs/heads/}
-  branches="$branches $b"
-  git show-ref -q --verify "refs/heads/$b" || die "no branch '$b' in $top"
+  plain "$b" || die "branch name contains control characters"
+  git show-ref -q --verify "refs/heads/$b" || die "no branch $(q "$b") in $top"
   n=$(git rev-list --count "refs/heads/$b" --not --remotes)
   echo "$b: $n commit(s) not on the remote yet" >&2
+  outargs="$outargs $(q "$b")"
+  pushes="${pushes}sandbox git-push $(q "$b")$nl"
   case "$b" in
     "$default"|main|master)
       warn="$warn
@@ -42,17 +65,16 @@ as sandbox/$b only). Commit on a feature branch instead (git switch -c fix/NAME)
     origin/*|sandbox/*)
       warn="$warn
 Note: '$b' starts with a remote's name; it comes out only as sandbox/$b, with no local
-branch. Rename it (git branch -m $b NEW-NAME)." ;;
+branch. Rename it (git branch -m $(q "$b") NEW-NAME)." ;;
   esac
 done
 
-name=${repo##*/}
-echo "Run on your computer, in your own clone of $repo:"
+echo "Run on your computer, from inside your own clone of $repo:"
 echo
 echo '```sh'
-printf 'cd ~/path/to/%s%*s# your clone of %s\n' "$name" "$((26 - ${#name} > 1 ? 26 - ${#name} : 1))" "" "$repo"
-printf 'sandbox out %s%s\n' "$repo" "$branches"
-for b in $branches; do printf 'sandbox git-push %s\n' "$b"; done
-printf '# or in one go: sandbox out-pipeline %s%s\n' "$repo" "$branches"
+printf 'sandbox out %s%s\n' "$(q "$repo")" "$outargs"
+echo '# to publish, after reviewing:'
+printf '%s' "$pushes"
+printf '# or both in one go: sandbox out-pipeline %s%s\n' "$(q "$repo")" "$outargs"
 echo '```'
 [ -z "$warn" ] || printf '%s\n' "$warn" >&2

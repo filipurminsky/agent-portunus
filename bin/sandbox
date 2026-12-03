@@ -22,6 +22,8 @@ MANAGED_SETTINGS="/Library/Application Support/ClaudeCode/managed-settings.json"
 YAZI_ENTRIES="yazi.toml keymap.toml theme.toml init.lua package.toml plugins flavors"
 # lazygit: config only, never state.yml (recent host repo paths).
 LAZYGIT_ENTRIES="config.yml"
+# tmux-which-key: the menu config tmux.conf links into the plugin dir (prefix-Space).
+WHICH_KEY_ENTRIES="config.yaml"
 LOCK=policy/.strict.lock        # mkdir lock for every write to policy/ (strict.policy, mode)
 BUNDLE_DIR="$ROOT/bundles"      # host-owned; `export` writes git bundles here
 
@@ -51,7 +53,7 @@ SYSBOX_SHA256_ARM64=04ca894ae0b53f0fa54eaacc173ce40363c9a95ea5450f773716a84ef650
 die() { echo "$*" >&2; exit 1; }
 
 # Temp files / lock removed on every exit path. Newline-separated (paths may contain spaces).
-CLEANUP="" HAVE_LOCK="" RESTORE_MODE="" RESTORE_UNTIL=""
+CLEANUP="" HAVE_LOCK="" RESTORE_MODE="" RESTORE_UNTIL="" RESTORE_LOCAL=""
 add_cleanup() { CLEANUP="$CLEANUP"$'\n'"$1"; }
 cleanup() {
   local f IFS=$'\n'; set -f
@@ -62,6 +64,11 @@ cleanup() {
     printf '%s\n' "$RESTORE_MODE" > policy/.mode.tmp && mv -f policy/.mode.tmp policy/mode \
       && echo "egress mode restored: $RESTORE_MODE" >&2
   fi
+  case "$RESTORE_LOCAL" in   # selftest interrupted while it had temporary rules in place
+    "") ;;
+    missing) rm -f policy/local.policy; echo "policy/local.policy removed again (selftest)" >&2 ;;
+    *) mv -f "$RESTORE_LOCAL" policy/local.policy && echo "policy/local.policy restored" >&2 ;;
+  esac
   [[ -z "$HAVE_LOCK" ]] || rm -rf "$LOCK"
 }
 trap cleanup EXIT
@@ -197,6 +204,10 @@ compose() {
   for e in $LAZYGIT_ENTRIES; do
     [[ -e "$HOME/.config/lazygit/$e" ]] || continue
     vols="$vols"$'\n'"      - \"$HOME/.config/lazygit/$e:/host-config/lazygit/$e:ro\""
+  done
+  for e in $WHICH_KEY_ENTRIES; do
+    [[ -e "$HOME/.config/tmux-which-key/$e" ]] || continue
+    vols="$vols"$'\n'"      - \"$HOME/.config/tmux-which-key/$e:/host-config/tmux-which-key/$e:ro\""
   done
   if [[ -n "$vols" ]]; then
     printf 'services:\n  sandbox:\n    volumes:%s\n' "$vols" > .managed.override.yml
@@ -469,29 +480,85 @@ policy_report() {
 
 # Hosts strict mode refused (or would refuse, in log mode), newest first. Destinations that
 # were refused for being private / unresolvable are left out: `allow` can't fix those.
+# denied [N]: hosts strict mode refused (or would refuse) in the last N log lines, newest
+# first, with the likely cause of the last refusal and what to do about it. Only a missing rule
+# gets a `sandbox allow` suggestion; pinning, the model API guard and the fixed network rules
+# are not changed by one, and refused telemetry needs nothing.
 denied() {
   local n="${1:-5000}"
   touch logs/http-audit.jsonl
   local out
   out=$(tail -n "$n" logs/http-audit.jsonl | jq -rs '
+    def clean: gsub("[\u0000-\u001f\u007f]"; "?");
+    def telemetry: test("(^|\\.)(sentry\\.io|statsig\\.com|statsigapi\\.net|featuregates\\.org|segment\\.(io|com)|datadoghq\\.(com|eu)|mixpanel\\.com|amplitude\\.com|posthog\\.com|honeycomb\\.io|bugsnag\\.com|rollbar\\.com)$|^telemetry\\.");
+    def cause($h; $r):
+      if ($h | test("^(\\*\\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"; "i") | not) then "fixed"
+      elif ($r | test("credential not pinned")) then "pin"
+      elif ($r | test("^model API guard")) then "guard"
+      elif ($h | telemetry) then "telemetry"
+      elif ($r | test("is not in the strict policy| not allowed for ")) then "rule"
+      else "fixed" end;
     ([ .[] | select(.type == "blocked" and ((.reason // "") | test("non-public|dns failure"))) | .host ] | unique) as $unfixable
     | [ .[] | select(((.host // "") as $h | ($h | sub(":[0-9]+$"; "")) == "127.0.0.1" and ((.port // "" | tostring) == "1" or ($h | endswith(":1")))) | not)
       | select(
         (.type == "blocked" and ((.reason // "") | test("not in the strict policy|not allowed")))
         or ((.policy.verdict? // "") | test("deny")))
-      | { h: (.host // "?" | sub(":[0-9]+$"; "")), ts: .ts,
+      | (.host // "?" | sub(":[0-9]+$"; "") | clean) as $h
+      | (.reason // .policy.reason? // "" | clean) as $r
+      | { h: $h, ts: .ts,
           what: (if .type == "blocked" then "connect"
                  elif .type == "tcp" then "TCP port \(.port // "?")"
                  elif .type == "websocket" then "WS " + ((.url // "") | sub("\\?.*$"; "") | sub("^[a-z]+://[^/]+"; "") | .[0:60])
                  else (.method // "TCP") + " " + ((.url // "") | sub("\\?.*$"; "") | sub("^[a-z]+://[^/]+"; "") | .[0:60]) end),
+          c: cause($h; $r), r: ($r | .[0:160]),
+          m: (if .type == "http" and ((.method // "") | test("^[A-Z]+$")) then .method else "-" end),
+          u: (if .type == "http" then ((.url // "") | sub("[?#].*$"; "") | clean) else "" end),
           v: (if .type == "blocked" then "deny" else .policy.verdict end) } ]
     | map(select(.h as $h | $unfixable | index($h) | not))
-    | group_by(.h) | map({h: .[0].h, n: length, last: (max_by(.ts)), v: ([.[].v] | unique | join(","))})
+    | group_by([.h, .c]) | map({h: .[0].h, n: length, last: (max_by(.ts)), v: ([.[].v] | unique | join(","))})
     | sort_by(.last.ts) | reverse[]
-    | [.last.ts, (.n|tostring), .v, .h, .last.what] | @tsv')
+    | [.last.ts, (.n|tostring), .v, .h, .last.c, (.last.what | clean), .last.m,
+       (if .last.u == "" then "-" else .last.u end), (if .last.r == "" then "-" else .last.r end)] | @tsv')
   if [[ -z "$out" ]]; then echo "Nothing denied in the last $n log lines."; return; fi
-  { printf 'LAST SEEN\tCOUNT\tVERDICT\tHOST\tLAST REQUEST\n'; echo "$out"; } | column -t -s $'\t'
-  echo; echo "Allow one (read-only):  sandbox allow HOST"
+  { printf 'LAST SEEN\tCOUNT\tVERDICT\tHOST\tCAUSE\tLAST REQUEST\n'; cut -f 1-6 <<<"$out"; } | column -t -s $'\t'
+
+  local host cause method url reason path
+  local rule="" pin="" guard="" fixed="" tele=""
+  while IFS=$'\t' read -r _ _ _ host cause _ method url reason; do
+    case "$cause" in
+      rule)
+        if [[ "$url" != "-" && "$method" != "-" ]]; then
+          path="/${url#*://*/}"; [[ "$url" == *://*/* ]] || path=/
+          rule+="  $host: $reason"$'\n'
+          rule+="    sandbox policy-test $method $(shq "$url")"$'\n'
+          rule+="    sandbox allow $(shq "$host") $method $(shq "$path")"
+          [[ "$method" == GET || "$method" == HEAD ]] || rule+="    # a write: only if the task must send data here"
+          rule+=$'\n'
+        else
+          rule+="  $host: $reason"$'\n'"    sandbox allow $(shq "$host")            # read-only (GET,HEAD), all paths"$'\n'
+        fi ;;
+      pin)       pin+="  $host"$'\n' ;;
+      guard)     guard+="  $host: $reason"$'\n' ;;
+      telemetry) tele+="  $host"$'\n' ;;
+      *)         fixed+="  $host: $reason"$'\n' ;;
+    esac
+  done <<<"$out"
+
+  echo
+  echo "Next steps (allow only what the task needs; the agent should say why):"
+  [[ -z "$rule" ]] || echo "(for a one-off need, add --for 30m after allow: the rule ends by itself)"
+  [[ -z "$rule" ]] || printf '\nNot in the policy. Check with policy-test, then allow the narrowest rule if needed:\n%s' "$rule"
+  [[ -z "$pin" ]] || printf '\nCredential not pinned: if this is your own login, run sandbox login (no policy change):\n%s' "$pin"
+  [[ -z "$guard" ]] || printf '\nRefused by the model API guard, by design (sandbox allow does not change it):\n%s' "$guard"
+  [[ -z "$fixed" ]] || printf '\nRefused by a fixed network rule (sandbox allow does not change it):\n%s' "$fixed"
+  [[ -z "$tele" ]] || printf '\nTelemetry / error reporting: blocked on purpose, no action needed:\n%s' "$tele"
+  return 0
+}
+
+# shq WORD: WORD as one shell word, for commands printed to copy.
+shq() {
+  if [[ -n "$1" && "$1" != *[!A-Za-z0-9_./:@%+=,-]* ]]; then printf '%s' "$1"
+  else printf "'%s'" "${1//\'/\'\\\'\'}"; fi
 }
 
 # Validate a candidate file in policy/ (the proxy sees it as /policy/NAME).
@@ -530,7 +597,7 @@ policy_tmp() {
     chmod 600 "$TMP"
     printf '%s\n' \
       "# Your additions to policy/strict.policy: gitignored, never committed, merged live." \
-      "# Same format. \`sandbox allow HOST\` / \`sandbox unallow HOST\` edit this file." \
+      "# Same format. \`sandbox allow [--for 30m] HOST\` / \`sandbox unallow HOST\` edit this file." \
       "" "[local]" > "$TMP"
   fi
 }
@@ -542,30 +609,87 @@ policy_install() {
 }
 
 in_local() { [[ -f "$LOCAL_POLICY" ]] && awk -v h="$1" '$1==h {f=1} END{exit !f}' "$LOCAL_POLICY"; }
+# A rule for HOST in local.policy without until= (i.e. not a temporary one).
+in_local_permanent() {
+  [[ -f "$LOCAL_POLICY" ]] && awk -v h="$1" '$1==h { l=$0; sub(/#.*/, "", l); if (l !~ /(^|[ \t])until=/) f=1 } END{exit !f}' "$LOCAL_POLICY"
+}
+
+# local.policy without the temporary rules that have expired (host clock; the proxy stops
+# matching them on its own clock anyway, this only keeps the file tidy), to stdout.
+local_pruned() {
+  [[ -f "$LOCAL_POLICY" ]] || return 0
+  awk -v now="$(date +%s)" '{
+    l = $0; sub(/#.*/, "", l); n = split(l, f, /[ \t]+/); drop = 0
+    for (i = 1; i <= n; i++) if (f[i] ~ /^until=[0-9]+$/ && substr(f[i], 7) + 0 <= now) drop = 1
+    if (!drop) print }' "$LOCAL_POLICY"
+}
+
+# Temporary rules in force, "HOST METHODS GLOBS<TAB>SECONDS LEFT" (policy.py --temporary).
+temporary_rules() {
+  local files=("$ROOT/policy/strict.policy")
+  [[ ! -f "$LOCAL_POLICY" ]] || files+=("$ROOT/$LOCAL_POLICY")
+  host_python "$ROOT/proxy/policy.py" --temporary "${files[@]}" 2>/dev/null \
+    || policy_py_files --temporary 2>/dev/null
+}
+show_temporary() {
+  local rule left out
+  out=$(temporary_rules) || out=""
+  if [[ -z "$out" ]]; then echo "temporary allow rules: none"; return; fi
+  echo "temporary allow rules (the proxy drops each at its end):"
+  while IFS=$'\t' read -r rule left; do
+    [[ "$left" =~ ^[0-9]+$ ]] || continue
+    if [[ $left -ge 3600 ]]; then left="$((left / 3600))h $(((left % 3600) / 60))m"
+    else left="$(((left + 59) / 60)) min"; fi
+    printf '  %-50s %s left\n' "$rule" "$left"
+  done <<<"$out"
+}
 
 allow_host() {
-  local host methods paths
-  host=$(printf '%s' "${1:?usage: sandbox allow HOST [METHODS] [PATH_GLOB...]}" | tr '[:upper:]' '[:lower:]')
+  local host methods paths p for="" secs until="" usage="usage: sandbox allow [--for DURATION] HOST [METHODS] [PATH_GLOB...]"
+  case "${1:-}" in
+    --for) for="${2:-}"; shift 2 || true; [[ -n "$for" ]] || { echo "$usage" >&2; return 1; } ;;
+    --for=*) for="${1#--for=}"; shift ;;
+  esac
+  if [[ -n "$for" ]]; then
+    secs=$(log_duration "$for") && [[ "$secs" != never ]] \
+      || { echo "Bad duration '$for': 30m, 2h, 1d (at most 7d)." >&2; return 1; }
+    until=$(( $(date +%s) + secs ))
+  fi
+  host=$(printf '%s' "${1:?$usage}" | tr '[:upper:]' '[:lower:]')
   host=${host#https://}; host=${host%%/*}
   methods="${2:-GET,HEAD}"; shift; shift || true; paths="$*"
   if [[ ! "$host" =~ ^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
     echo "Not a hostname: $host" >&2; return 1
   fi
   [[ "$methods$paths" != *[$'\n'$'\r'#]* ]] || { echo "Methods/paths must not contain newlines or '#'." >&2; return 1; }
+  for p in "$@"; do
+    [[ "$p" == /* ]] || { echo "Path globs start with '/': $p" >&2; return 1; }
+  done
   lock_policy
-  if in_local "$host"; then
+  if in_local_permanent "$host"; then
     echo "$host is already in $LOCAL_POLICY:"; awk -v h="$host" '$1==h' "$LOCAL_POLICY"
+    [[ -z "$until" ]] || echo "(a temporary rule adds nothing to a permanent one: sandbox unallow $host first)"
     return 0
   fi
   [[ "$methods" == "*" ]] && echo "Warning: '*' lets the agent send data to $host (POST/PUT...)." >&2
   policy_tmp
+  [[ ! -f "$LOCAL_POLICY" ]] || local_pruned > "$TMP"
   { [[ -z "$(tail -c 1 "$TMP")" ]] || echo
     # Keep `allow` entries in [local], whatever group was written last by hand.
     [[ "$(grep -E '^\[[A-Za-z0-9_.-]+\]' "$TMP" | tail -1 | awk '{print $1}')" == "[local]" ]] \
       || printf '\n[local]\n'
-    printf '%-24s %-9s %s # added %s\n' "$host" "$methods" "$paths" "$(date +%F)"; } >> "$TMP"
+    if [[ -n "$until" ]]; then
+      printf '%-24s %-9s %s until=%s # added %s, for %s\n' "$host" "$methods" "$paths" "$until" \
+        "$(date '+%F %H:%M')" "$for"
+    else
+      printf '%-24s %-9s %s # added %s\n' "$host" "$methods" "$paths" "$(date +%F)"
+    fi; } >> "$TMP"
   policy_install "$TMP" || return 1
-  echo "Allowed: $host $methods ${paths:-/**}  (in $LOCAL_POLICY, live now in strict mode)"
+  if [[ -n "$until" ]]; then
+    echo "Allowed for $for: $host $methods ${paths:-/**}  (until $(date -r "$until" '+%H:%M' 2>/dev/null || date -d "@$until" '+%H:%M'); the proxy drops it then, no cleanup needed)"
+  else
+    echo "Allowed: $host $methods ${paths:-/**}  (in $LOCAL_POLICY, live now in strict mode)"
+  fi
 }
 
 unallow_host() {
@@ -575,7 +699,7 @@ unallow_host() {
     echo "$host is not in $LOCAL_POLICY (strict.policy is edited by hand)." >&2; return 1
   fi
   policy_tmp
-  awk -v h="$host" '$1!=h' "$LOCAL_POLICY" > "$TMP"
+  local_pruned | awk -v h="$host" '$1!=h' > "$TMP"
   policy_install "$TMP" && echo "Removed $host from $LOCAL_POLICY."
 }
 
@@ -885,6 +1009,54 @@ recorded_repo() {
 record_repo() {
   [[ "$2" =~ $REPO_RE && "/$2/" != */../* ]] || return 0
   [[ "$(recorded_repo "$1" || true)" == "$2" ]] || hgit -C "$1" config sandbox.repo "$2" || true
+}
+
+# sandbox shell [--repo [CLONE]]: tmux session "main" in the sandbox. --repo: from inside a
+# host clone (or naming it), open a new window in the clone's repo under /workspace, the one
+# `in` / `out` recorded in the clone's git config (sandbox.repo; --as names included). Not
+# imported yet: print the `sandbox in` command instead. Host git reads only the clone's config.
+sandbox_shell() {
+  local usage="usage: sandbox shell [--repo [CLONE]]" r="" name
+  case "${1:-}" in
+    "") ;;
+    --repo)
+      shift
+      if [[ $# -eq 1 ]] && is_clone "$1"; then host_clone "$1"
+      elif [[ $# -eq 0 ]]; then cwd_clone
+      else die "$usage (CLONE: a clone on the host)"; fi
+      if ! r=$(recorded_repo "$HOST_CLONE"); then
+        name=${HOST_CLONE##*/}
+        echo "$HOST_CLONE isn't in the sandbox yet (no sandbox.repo in its git config). Import it:" >&2
+        echo >&2
+        if [[ $# -eq 1 ]]; then echo "  sandbox in $(shq "$HOST_CLONE")" >&2; else echo "  sandbox in" >&2; fi
+        echo >&2
+        if [[ -e "$SANDBOX_DIR/$name" ]]; then
+          echo "(/workspace/$name exists already: if it isn't this repository, use sandbox in --as OTHER-NAME)" >&2
+        fi
+        if [[ $# -eq 1 ]]; then echo "then: sandbox shell --repo $(shq "$HOST_CLONE")" >&2
+        else echo "then: sandbox shell --repo" >&2; fi
+        return 1
+      fi ;;
+    *) die "$usage" ;;
+  esac
+  running || { init; compose up -d --build --wait --remove-orphans; }
+  if [[ -z "$r" ]]; then
+    compose exec -u agent -w /workspace sandbox tmux new -A -s main
+    return
+  fi
+  if ! compose exec -T -u agent sandbox test -d "/workspace/$r/.git" </dev/null 2>/dev/null; then
+    echo "$HOST_CLONE is recorded as /workspace/$r, but there is no repository there now. Import it again:" >&2
+    echo >&2
+    if [[ "$r" == */* ]]; then echo "  sandbox in --as ${r##*/} $(shq "$HOST_CLONE")" >&2
+    else echo "  sandbox in $(shq "$HOST_CLONE")" >&2; fi
+    return 1
+  fi
+  echo "Opening /workspace/$r in tmux session main."
+  # A new window in the running session (it becomes the current one), then attach; with no
+  # session yet, the session's first window starts there.
+  compose exec -u agent -w "/workspace/$r" sandbox sh -c '
+    if tmux has-session -t main 2>/dev/null; then tmux new-window -t main: -c "$1" -n "$2"; fi
+    exec tmux new -A -s main -c "$1"' _ "/workspace/$r" "${r##*/}"
 }
 
 # The default branch of remote R in clone C: what refs/remotes/R/HEAD points to, else main.
@@ -1594,6 +1766,7 @@ vm_mounts() {
     "$HOME/.config/nvim" "$HOME/.config/tmux" "$HOME/.config/lazygit"
   # The whole yazi dir (VM mounts are directories); containers still get only YAZI_ENTRIES.
   [[ ! -d "$HOME/.config/yazi" ]] || printf '%s\tro\n' "$HOME/.config/yazi"
+  [[ ! -d "$HOME/.config/tmux-which-key" ]] || printf '%s\tro\n' "$HOME/.config/tmux-which-key"
   [[ ! -f "$MANAGED_SETTINGS" ]] || printf '%s\tro\n' "${MANAGED_SETTINGS%/*}"
 }
 
@@ -1734,11 +1907,15 @@ Usage: sandbox <command>
                 build (if needed) and start proxy + sandbox (+ docker with Sysbox); with
                 services, only those (up proxy: rebuild the proxy after editing proxy/*.py,
                 without restarting the sandbox)
-  shell         attach to tmux session "main" in the sandbox (starts it if needed)
+  shell [--repo [CLONE]]
+                attach to tmux session "main" in the sandbox (starts it if needed).
+                --repo, run inside a host clone (or naming it): open a new window in that
+                clone's repo in /workspace (the one in / out recorded, --as names too); if
+                it isn't imported yet, print the sandbox in command
   exec CMD...   run a command in the sandbox as the agent user
   logs [-f]     audit log summary (-f full JSON)
   web           browse recorded flows in mitmweb at http://127.0.0.1:8081
-  status        show containers
+  status        show containers, egress mode, temporary allow rules, credential pins
   shell-init [zsh|bash]
                 shell code that makes git refuse to run under SANDBOX_DIR (prompts, plugins,
                 you): eval "\$(sandbox shell-init)" in ~/.zshrc, after the prompt setup
@@ -1809,10 +1986,13 @@ Egress policy (policy/strict.policy, shipped + policy/local.policy, yours, gitig
   policy-test METHOD URL   what strict mode would do with one request
   policy-report [N]        what was / would be blocked (optionally last N log lines)
   policy-selftest          run the policy engine and credential-pinning tests
-  denied [N]               hosts strict mode refused / would refuse, newest first
-  allow HOST [METHODS] [PATHS...]   add to policy/local.policy (default GET,HEAD, all
-                           paths); live
-  unallow HOST             remove a host's rules from policy/local.policy
+  denied [N]               hosts strict mode refused / would refuse, newest first, with
+                           the cause and what to do (policy-test, scoped allow, login)
+  allow [--for DURATION] HOST [METHODS] [PATHS...]
+                           add to policy/local.policy (default GET,HEAD, all paths); live.
+                           --for 30m (2h, 1d; at most 7d): a temporary rule; the proxy stops
+                           matching it then, on its clock (status lists what is left)
+  unallow HOST             remove a host's rules (temporary ones too) from policy/local.policy
 
 Credential pinning (Anthropic/OpenAI hosts accept only your own pinned logins):
   login [MIN|close]        open a login window (default 5 min): credentials used meanwhile
@@ -1848,8 +2028,7 @@ cmd="${1:-help}"; shift || true
 case "$cmd" in help|-h|--help) ;; *) validate_sandbox_dir ;; esac
 case "$cmd" in
   up)      init; require_git_fsck warn; compose up -d --build --wait --remove-orphans "$@" ;;
-  shell)   running || { init; compose up -d --build --wait --remove-orphans; }
-           compose exec -u agent -w /workspace sandbox tmux new -A -s main ;;
+  shell)   sandbox_shell "$@" ;;
   exec)    compose exec -u agent -w /workspace sandbox "$@" ;;
   logs)
     touch logs/http-audit.jsonl
@@ -1861,6 +2040,7 @@ case "$cmd" in
              --user "$USER_UID:$USER_GID" -e HOME=/tmp --entrypoint mitmweb "$MITM_IMAGE" \
               --web-host 0.0.0.0 --no-web-open-browser -n -r /logs/flows.mitm ;;
   status)  compose ps; echo; echo "egress mode: $(current_mode)"
+           show_temporary
            echo "credential pins: $(pin_count), login window $(window_state)"
            if [[ -n "${SANDBOX_GIT_GUARD:-}" ]]; then echo "shell git guard: on (git refuses to run in $SANDBOX_DIR)"
            else echo "shell git guard: off in this shell (eval \"\$(sandbox shell-init)\" in ~/.zshrc; see sandbox help)"; fi ;;

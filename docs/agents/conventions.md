@@ -18,7 +18,7 @@
 - The mitmproxy image (tag + index digest) appears in `proxy/Dockerfile` (`FROM`) and
   `MITM_IMAGE` in `bin/sandbox`; keep them equal (`sandbox selftest` checks it).
 - `sandbox/Dockerfile` pins the Ubuntu base digest, NodeSource key fingerprint and
-  `NODE_VERSION`, Neovim version + per-arch sha256, `NVM_VERSION` + sha256, `UV_VERSION` / `RUSTUP_VERSION` + per-arch sha256, `CLAUDE_CODE_VERSION`, `CODEX_VERSION`,
+  `NODE_VERSION`, Neovim version + per-arch sha256, `NVM_VERSION` + sha256, `UV_VERSION` / `RUSTUP_VERSION` / `RIPGREP_VERSION` / `ZOXIDE_VERSION` + per-arch sha256, `CLAUDE_CODE_VERSION`, `CODEX_VERSION`,
   the `docker:*-cli` image digest. Bump them deliberately; lookup commands are in the
   Dockerfile comments.
 - `docker-compose.dind.yml` pins the `docker:*-dind` image digest; `bin/sandbox` pins

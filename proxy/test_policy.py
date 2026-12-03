@@ -109,6 +109,77 @@ class MatchTests(unittest.TestCase):
         self.assertIn("not in the strict policy", self.p.check("example.com", "GET", "/")[1])
 
 
+class TemporaryRuleTests(unittest.TestCase):
+    NOW = 1_800_000_000
+
+    def policy(self, text):
+        rules, errors, groups = P.parse(text, "local.policy", now=self.NOW)
+        self.assertEqual(errors, [])
+        return P.Policy(rules, groups)
+
+    def test_matches_until_expiry_then_not(self):
+        p = self.policy(f"[local]\nstatic.rust-lang.org GET,HEAD /dist/** until={self.NOW + 1800}\n")
+        ok, reason = p.check("static.rust-lang.org", "GET", "/dist/x.tar.xz", now=self.NOW + 60)
+        self.assertTrue(ok)
+        self.assertIn("temporary: 29 min left", reason)
+        self.assertTrue(p.host_known("static.rust-lang.org", now=self.NOW + 1799))
+        # Scope still applies while it is in force.
+        self.assertFalse(p.check("static.rust-lang.org", "POST", "/dist/x", now=self.NOW)[0])
+        self.assertFalse(p.check("static.rust-lang.org", "GET", "/other", now=self.NOW)[0])
+        # Expired: unknown host at connect time, denied with a reason that says why.
+        self.assertFalse(p.host_known("static.rust-lang.org", now=self.NOW + 1800))
+        ok, reason = p.check("static.rust-lang.org", "GET", "/dist/x", now=self.NOW + 1800)
+        self.assertFalse(ok)
+        self.assertIn("not in the strict policy (its temporary rule expired)", reason)
+
+    def test_token_position_and_default_globs(self):
+        p = self.policy(f"a.example.com GET until={self.NOW + 60}\n"
+                        f"b.example.com GET until={self.NOW + 60} /x/**\n")
+        self.assertTrue(p.check("a.example.com", "GET", "/anything", now=self.NOW)[0])
+        self.assertTrue(p.check("b.example.com", "GET", "/x/y", now=self.NOW)[0])
+        self.assertFalse(p.check("b.example.com", "GET", "/y", now=self.NOW)[0])
+
+    def test_permanent_rule_survives_expiry_of_temporary_one(self):
+        p = self.policy(f"x.example.com GET\nx.example.com POST /api until={self.NOW + 60}\n")
+        later = self.NOW + 61
+        self.assertTrue(p.check("x.example.com", "GET", "/", now=later)[0])
+        self.assertFalse(p.check("x.example.com", "POST", "/api", now=later)[0])
+
+    def test_invalid_until_is_an_error(self):
+        for bad in ("until=", "until=soon", "until=-5", f"until={self.NOW + 7 * 86400 + 1}",
+                    f"until={self.NOW + 60} until={self.NOW + 60}", "until=1.5"):
+            _, errors, _ = P.parse(f"x.example.com GET {bad}\n", now=self.NOW)
+            self.assertTrue(errors, bad)
+
+    def test_expired_rule_is_not_an_error(self):
+        # A file must stay valid after its temporary rules expire (else the whole file
+        # would fall back to its last good version).
+        _, errors, _ = P.parse(f"x.example.com GET until={self.NOW - 1}\n", now=self.NOW)
+        self.assertEqual(errors, [])
+
+    def test_temporary_listing(self):
+        p = self.policy(f"x.example.com GET,HEAD /a/** until={self.NOW + 600}\n"
+                        f"y.example.com GET until={self.NOW - 1}\nz.example.com GET\n")
+        got = [(r.host, left) for r, left in p.temporary(now=self.NOW)]
+        self.assertEqual(got, [("x.example.com", 600)])
+
+    def test_cli_temporary(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "local.policy")
+            now = int(time.time())
+            with open(f, "w") as fh:
+                fh.write(f"[local]\nx.example.com GET /a/** until={now + 600}\n"
+                         f"y.example.com GET until={now - 5}\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(P._cli(["--temporary", f]), 0)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            rule, left = lines[0].split("\t")
+            self.assertEqual(rule, "x.example.com GET /a/**")
+            self.assertTrue(590 <= int(left) <= 600, left)
+
+
 def _write_atomic(path: str, data: bytes) -> None:
     """Like `sandbox mode`: tmp file + rename, so the inode changes."""
     tmp = path + ".tmp"
@@ -485,6 +556,12 @@ class ShippedPolicyTests(unittest.TestCase):
             ("platform.claude.com", "GET", "/v1/oauth/hello"),
             ("claude.ai", "GET", "/"),
             ("chatgpt.com", "POST", "/backend-api/codex/responses"),
+            ("chatgpt.com", "POST", "/backend-api/codex/responses/compact"),
+            ("chatgpt.com", "GET", "/backend-api/codex/models"),
+            ("chatgpt.com", "GET", "/backend-api/wham/usage"),
+            ("api.openai.com", "POST", "/v1/responses"),
+            ("api.openai.com", "POST", "/v1/responses/compact"),
+            ("api.openai.com", "GET", "/v1/models"),
             ("github.com", "POST", "/octocat/Hello-World.git/git-upload-pack"),
             ("registry.npmjs.org", "POST", "/-/npm/v1/security/advisories/bulk"),
             ("files.pythonhosted.org", "GET", "/packages/x.whl"),
@@ -511,6 +588,24 @@ class ShippedPolicyTests(unittest.TestCase):
             ("pypi.org", "POST", "/"),
             ("crates.io", "PUT", "/api/v1/crates/new"),
             ("chatgpt.com", "POST", "/other"),
+            # OpenAI: writes only on the model endpoints (the rest acts outside this proxy)
+            ("chatgpt.com", "POST", "/backend-api/conversation"),
+            ("chatgpt.com", "POST", "/backend-api/wham/tasks"),
+            ("chatgpt.com", "POST", "/backend-api/wham/environments"),
+            ("chatgpt.com", "POST", "/backend-api/share/create"),
+            ("chatgpt.com", "POST", "/backend-api/gizmos/snorlax/upsert"),
+            ("chatgpt.com", "POST", "/backend-api/codex/responses/x/y"),
+            # Codex 0.173: web search ("open" fetches any URL), ChatGPT apps / MCP, telemetry
+            ("chatgpt.com", "POST", "/backend-api/codex/alpha/search"),
+            ("chatgpt.com", "POST", "/backend-api/ps/mcp"),
+            ("chatgpt.com", "POST", "/backend-api/ps/apps/batch"),
+            ("chatgpt.com", "POST", "/backend-api/codex/analytics-events/events"),
+            ("chatgpt.com", "PUT", "/backend-api/codex/responses"),
+            ("api.openai.com", "POST", "/v1/files"),
+            ("api.openai.com", "POST", "/v1/chat/completions"),
+            ("api.openai.com", "POST", "/v1/assistants"),
+            ("api.openai.com", "POST", "/v1/containers"),
+            ("api.openai.com", "DELETE", "/v1/files/f1"),
             # Anthropic hosts: writes only on the known paths
             ("api.anthropic.com", "POST", "/v1/files"),
             ("api.anthropic.com", "DELETE", "/v1/files/f1"),
@@ -924,6 +1019,37 @@ class ApiGuardTests(unittest.TestCase):
         chat = json.dumps({"messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": "HTTPS://evil"}}]}]}).encode()
         self.assertFalse(G.check_request("api.openai.com", "POST", "/v1/chat/completions", chat)[0])
+
+    def test_openai_live_web_search(self):
+        # Codex's default ("cached") sends external_web_access: false; live search can open
+        # pages the conversation names, so anything else is refused on OpenAI hosts.
+        resp = lambda tool: json.dumps({"model": "gpt", "input": [], "tools": [tool]}).encode()
+        for h, p in (("chatgpt.com", "/backend-api/codex/responses"), ("api.openai.com", "/v1/responses")):
+            self.assertTrue(G.check_request(h, "POST", p, resp(
+                {"type": "web_search", "external_web_access": False}))[0], h)
+            for live in ({"type": "web_search"}, {"type": "web_search", "external_web_access": True},
+                         {"type": "web_search", "external_web_access": "false"},
+                         {"type": "web_search", "external_web_access": None},
+                         {"type": "WEB_SEARCH_preview"}):
+                ok, why = G.check_request(h, "POST", p, resp(live))
+                self.assertFalse(ok, (h, live))
+                self.assertIn("live web access", why)
+        # Anthropic's web search has no such parameter and fetches nothing chosen by the request
+        self.assertTrue(self.ok(_req(tools=[{"type": "web_search_20250305", "name": "web_search"}]))[0])
+        ws = json.dumps({"type": "response.create", "tools": [{"type": "web_search"}]})
+        self.assertFalse(G.check_message(ws, "chatgpt.com")[0])
+        self.assertTrue(G.check_message(ws, "api.anthropic.com")[0])
+
+    def test_openai_websocket_only_on_model_endpoints(self):
+        for p in ("/backend-api/codex/responses", "/v1/realtime", "/v1/responses"):
+            self.assertTrue(G.check_request("chatgpt.com", "GET", p, b"", websocket=True)[0], p)
+        for p in ("/backend-api/conversation", "/backend-api/codex/responsesX", "/backend-api/wham/tasks"):
+            ok, why = G.check_request("chatgpt.com", "GET", p, b"", websocket=True)
+            self.assertFalse(ok, p)
+            self.assertIn("WebSocket", why)
+        self.assertTrue(G.check_request("chatgpt.com", "GET", "/backend-api/conversation", b"")[0])
+        # Anthropic hosts are not limited this way (Claude Code's voice mode uses one)
+        self.assertTrue(G.check_request("api.anthropic.com", "GET", "/api/ws/x", b"", websocket=True)[0])
 
     def test_hosted_agents_and_uninspectable(self):
         self.assertFalse(self.ok(b"{}", "/v1/sessions")[0])

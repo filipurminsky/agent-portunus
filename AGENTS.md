@@ -22,12 +22,13 @@ regression unless the user explicitly asked for it. Read
 | `docker-compose.dind.yml` | `docker` service (on `internal` too): Docker daemon for the agent under Sysbox; added only when the daemon has `sysbox-runc` |
 | `sandbox/Dockerfile`, `entrypoint.sh`, `sync-dotfiles` | Ubuntu 24.04 image, non-root `agent`, CA install, read-only dotfile copy |
 | `sandbox/push-help` | in the image: prints the host commands (`sandbox out` / `git-push`) for the agent's branches |
+| `sandbox/yazi-tmux-popup` | in the image: yazi wrapper for the tmux config's prefix-y popup (cd's the origin pane on quit) |
 | `sandbox/agent-instructions.md` | what the agents are told about the sandbox: `/etc/claude-code/CLAUDE.md` + top of Codex's `AGENTS.md`; keep in sync with what the policy and `bin/sandbox` do |
 | `proxy/Dockerfile`, `launch.py`, `healthcheck.py` | proxy image: addon baked in, launcher (no `-s`, no reload, exits if the addon fails), enforcement-proving healthcheck |
 | `proxy/audit.py` | mitmproxy addon: connect gatekeeper, policy enforcement, revocation, JSONL audit log |
-| `proxy/policy.py` | pure policy parser/matcher, file reloaders, CLI (`--check`, `--test`, `--mode`) |
+| `proxy/policy.py` | pure policy parser/matcher (temporary `until=` rules on its own clock), file reloaders, CLI (`--check`, `--test`, `--temporary`, `--mode`) |
 | `proxy/redact.py` | stdlib-only credential redaction for URLs, JSON, form bodies |
-| `proxy/apiguard.py` | stdlib-only model-API guard: refuses remote MCP, web_fetch, URL sources, hosted agents |
+| `proxy/apiguard.py` | stdlib-only model-API guard: refuses remote MCP, web_fetch, URL sources, hosted agents, OpenAI live web search and off-endpoint WebSockets |
 | `proxy/uploads.py` | stdlib-only log-mode upload limits (per request/connection, per hour) |
 | `proxy/pins.py` | stdlib-only credential pinning: which credentials a request carries, login window, hash store |
 | `proxy/test_policy.py` | unittest suite for `policy.py`, `redact.py`, `pins.py`, `uploads.py` and the shipped policy (runs on the host) |

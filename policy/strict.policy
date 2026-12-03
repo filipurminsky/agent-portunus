@@ -39,9 +39,19 @@ downloads.claude.ai      GET,HEAD       # version checks, plugin executables
 # OpenAI doesn't document Codex's runtime endpoints; confirm with `sandbox policy-report`
 # after a logged-in session in log mode.
 [openai]
-api.openai.com           *              # API-key mode
+# Writes only on the model endpoints, like [anthropic]. Elsewhere POSTs make OpenAI act for
+# the account outside this proxy: ChatGPT conversations with browsing, GPT Actions,
+# connectors, Codex cloud tasks and environments (/backend-api/wham/tasks, their own network
+# access), share links. Also refused on purpose (seen from Codex 0.173): its web search
+# (/backend-api/codex/alpha/search: its "open" command makes OpenAI fetch any URL the request
+# names), ChatGPT apps / MCP (/backend-api/ps/mcp, /ps/apps/batch: like [connectors]) and
+# telemetry (/backend-api/codex/analytics-events). WebSocket upgrades (GETs) are limited to the
+# model endpoints by the model API guard (proxy/apiguard.py).
+api.openai.com           GET,HEAD       # API-key mode: model list, reads
+api.openai.com           POST  /v1/responses  /v1/responses/*   # the model (+ compact, input_tokens)
 auth.openai.com          GET,POST       # device-code login, token refresh
-chatgpt.com              GET,POST  /backend-api/**   # ChatGPT-login model traffic (+ WebSocket upgrade)
+chatgpt.com              GET,HEAD  /backend-api/**   # ChatGPT login: models, usage, config, WebSocket upgrade
+chatgpt.com              POST  /backend-api/codex/responses  /backend-api/codex/responses/*   # the model (+ compact)
 
 # ── GitHub, read-only ────────────────────────────────────────────────────────────
 # git fetch = GET info/refs + POST git-upload-pack. git push = POST git-receive-pack (denied).

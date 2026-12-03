@@ -30,7 +30,7 @@ ARG TARGETARCH
 #           curl -fsSL https://github.com/nvm-sh/nvm/archive/refs/tags/<TAG>.tar.gz | shasum -a 256
 #   rustup: curl -fsSL https://static.rust-lang.org/rustup/release-stable.toml (version);
 #           sha256 = https://static.rust-lang.org/rustup/archive/<VER>/<TARGET>/rustup-init.sha256
-#   lazygit, delta, glow, ouch, uv: sha256 = the "digest" of each release asset
+#   lazygit, delta, glow, ouch, uv, ripgrep, zoxide: sha256 = the "digest" of each release asset
 #           (gh release view <tag> -R <repo> --json assets); versions match the host's where possible
 ARG NODE_VERSION=22.23.5-1nodesource1
 # NodeSource repo signing key ("NSolid <nsolid-gpg@nodesource.com>"), per nodesource/distributions
@@ -50,6 +50,12 @@ ARG GLOW_SHA256_ARM64=810c39f4691feb75e675a5f5f54b9fa091354e7599d9cf9c9fc9b97e47
 ARG OUCH_VERSION=0.8.3
 ARG OUCH_SHA256_AMD64=f0664cbb3bf8c5c781637da2c8bb86b4561a8709f7e10ddb1188150e68e619a7
 ARG OUCH_SHA256_ARM64=d3f856069f264a9f43128cd90491666a3344f1743f68a3f56ac8735072697a6f
+ARG RIPGREP_VERSION=16.0.0
+ARG RIPGREP_SHA256_AMD64=165451eaf35f977c0bd6cff1fb93e4fcce0ebd87e90a4b5e976507baf50f4a03
+ARG RIPGREP_SHA256_ARM64=0b0bddcfaf42be1f3c56bf929d70defd1a2d96f2577aecbd7029a3734ddb4740
+ARG ZOXIDE_VERSION=0.10.0
+ARG ZOXIDE_SHA256_AMD64=2d93385b99f3e82cf2701609a1bffcad863fbeb75aa3fe7eb6be4d29be68b1ae
+ARG ZOXIDE_SHA256_ARM64=f1f16c5d6298d63dee467eedea1cdcd8490e43e493bea43acd416dc9033ef641
 ARG NVM_VERSION=v0.41.0
 ARG NVM_SHA256=532560c9ecc6ef484279fcc1c600e9346537bc7913b891ffd0ec0caca5072694
 ARG UV_VERSION=0.13.12
@@ -69,7 +75,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 LC_ALL=C.UTF-8 TZ=UTC
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl gnupg git tmux ripgrep fd-find fzf jq less \
+      ca-certificates curl gnupg git tmux fd-find fzf jq less \
       build-essential python3 python3-pip python3-venv unzip xz-utils \
       gosu procps file tree locales \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
@@ -108,13 +114,14 @@ RUN set -eu; \
     ln -s "/opt/nvim-linux-${A}/bin/nvim" /usr/local/bin/nvim
 
 # Tools used by the lazygit / yazi configs (yazi previewers: mediainfo, ouch, pdftoppm;
-# zoxide plugin; compress plugin: 7z). Not included (too heavy): libreoffice, ffmpeg,
-# imagemagick, so office/video previews stay empty.
+# compress plugin: 7z; zoxide is a release binary below). Not included (too heavy):
+# libreoffice, ffmpeg, imagemagick, so office/video previews stay empty.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      zoxide mediainfo 7zip poppler-utils \
+      mediainfo 7zip poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# lazygit, delta, glow, ouch, uv (+ uvx): release binaries, sha256-verified before extraction.
+# lazygit, delta, glow, ouch, uv (+ uvx), ripgrep, zoxide: release binaries, sha256-verified
+# before extraction.
 # uv installs Pythons (`uv python install`) to ~/.local/share/uv and tools to ~/.local/bin.
 RUN set -eu; \
     case "$TARGETARCH" in \
@@ -148,7 +155,11 @@ RUN set -eu; \
       "$(pick "$OUCH_SHA256_AMD64" "$OUCH_SHA256_ARM64")" ouch; \
     fetch "$gh/astral-sh/uv/releases/download/${UV_VERSION}/uv-${R}-unknown-linux-gnu.tar.gz" \
       "$(pick "$UV_SHA256_AMD64" "$UV_SHA256_ARM64")" uv uvx; \
-    for b in lazygit delta glow ouch uv uvx; do "$b" --version >/dev/null; done; \
+    fetch "$gh/BurntSushi/ripgrep/releases/download/${RIPGREP_VERSION}/ripgrep-${RIPGREP_VERSION}-${R}-unknown-linux-gnu.tar.gz" \
+      "$(pick "$RIPGREP_SHA256_AMD64" "$RIPGREP_SHA256_ARM64")" rg; \
+    fetch "$gh/ajeetdsouza/zoxide/releases/download/v${ZOXIDE_VERSION}/zoxide-${ZOXIDE_VERSION}-${R}-unknown-linux-musl.tar.gz" \
+      "$(pick "$ZOXIDE_SHA256_AMD64" "$ZOXIDE_SHA256_ARM64")" zoxide; \
+    for b in lazygit delta glow ouch uv uvx rg zoxide; do "$b" --version >/dev/null; done; \
     [ "$(uv --version | cut -d' ' -f2)" = "${UV_VERSION}" ]
 
 COPY --from=yazi /usr/local/bin/yazi /usr/local/bin/ya /usr/local/bin/
@@ -188,7 +199,10 @@ WORKDIR /home/agent
 # Agent-writable bin dirs go AFTER the system dirs here, so a root process (e.g. a
 # `docker exec` without -u) can't be hijacked by a shim named like a system command.
 # entrypoint.sh resets PATH to system dirs only; agent shells prepend them via .bashrc.
+# zoxide's database (`z` in bash and yazi) lives in the shell-history volume, so it survives
+# rebuilds. An image ENV, not .bashrc: tmux popups (yazi) don't read .bashrc.
 ENV NPM_CONFIG_PREFIX=/home/agent/.npm-global \
+    _ZO_DATA_DIR=/home/agent/.history/zoxide \
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/agent/.npm-global/bin:/home/agent/.local/bin:/home/agent/.cargo/bin
 # Exact CLI versions. Install scripts are skipped; only claude-code's own postinstall
 # (copies the native binary from its platform package, no network) is run explicitly.
@@ -213,6 +227,7 @@ RUN mkdir -p .nvm .npm-global .claude .codex .config .local/share/nvim .local/st
        'shopt -s histappend; PROMPT_COMMAND="history -a${PROMPT_COMMAND:+; $PROMPT_COMMAND}"' \
        "alias vim=nvim" \
        '. /etc/sandbox/nvm.bash' \
+       'eval "$(zoxide init bash)"' \
        'PS1="\[\e[33m\][sandbox]\[\e[0m\] \w \$ "' >> .bashrc
 
 # rustup (sha256-verified rustup-init) in ~/.cargo + ~/.rustup, no toolchain: the agent picks
@@ -256,6 +271,8 @@ ENV CLAUDE_CONFIG_DIR=/home/agent/.claude \
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY sync-dotfiles /usr/local/bin/sync-dotfiles
 COPY push-help /usr/local/bin/push-help
+# The tmux config's prefix-y popup runs this wrapper (a copy of the host's ~/.local/bin one).
+COPY yazi-tmux-popup /usr/local/bin/yazi-tmux-popup
 # Instructions for the agents about the sandbox. Claude Code: managed CLAUDE.md, loaded in
 # every session, root-owned. Codex has no system-wide file: sync-dotfiles puts the same text
 # into $CODEX_HOME/AGENTS.md (agent-writable volume) on every start.
@@ -263,6 +280,7 @@ COPY agent-instructions.md /etc/claude-code/CLAUDE.md
 COPY agent-instructions.md /etc/sandbox/AGENTS.md
 COPY nvm.bash /etc/sandbox/nvm.bash
 RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/sync-dotfiles /usr/local/bin/push-help \
+    /usr/local/bin/yazi-tmux-popup \
     && chmod 644 /etc/claude-code/CLAUDE.md /etc/sandbox/AGENTS.md /etc/sandbox/nvm.bash
 
 WORKDIR /workspace

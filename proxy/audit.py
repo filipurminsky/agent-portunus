@@ -379,7 +379,10 @@ def _evaluate(flow: http.HTTPFlow) -> tuple[bool, str]:
             if not PINS.has(cred):
                 return False, (f"credential not pinned (sha256 {pinmod.short(cred)}); "
                                "run `sandbox login` on the host to pin your own login")
-        g_ok, g_reason = apiguard.check_request(host, req.method, req.path, _decoded(req))
+        # A WebSocket handshake (request hook), or one already open (websocket_message
+        # re-evaluates): broad on purpose, a variant spelling must not skip the check.
+        ws = flow.websocket is not None or "websocket" in req.headers.get("upgrade", "").lower()
+        g_ok, g_reason = apiguard.check_request(host, req.method, req.path, _decoded(req), websocket=ws)
         if not g_ok:
             return False, f"model API guard: {g_reason}"
     return ok, reason
@@ -450,6 +453,14 @@ class Audit:
                 reason = f"port {port} is not allowed in strict mode"
             elif not POLICY.get().host_known(host):
                 reason = f"host {pol.norm_host(host)} is not in the strict policy"
+        elif not _is_ip(host) and not POLICY.get().host_known(host):
+            # Log mode: the lookup below already carries the name to its DNS servers (an
+            # attacker's, for <data>.evil.example), before any request is counted and even
+            # when the connection is then refused (private address, no address). So the
+            # name counts against the upload limits like the bytes it is.
+            up_ok, up_reason = UPLOADS.allow(None, len(host.encode("utf-8", "replace")))
+            if not up_ok:
+                reason = f"dns lookup refused: {up_reason}"
         if reason is None:
             try:
                 ips = await _resolve(host, port)
@@ -620,7 +631,7 @@ class Audit:
         # Client messages to model APIs carry request parameters too (Codex response.create).
         if msg.from_client and policy.get("verdict") == "allow" \
                 and pinmod.is_pinned_host(_req_host(flow)):
-            g_ok, g_reason = apiguard.check_message(msg.content or b"")
+            g_ok, g_reason = apiguard.check_message(msg.content or b"", _req_host(flow))
             if not g_ok:
                 if mode == "strict":
                     msg.drop()

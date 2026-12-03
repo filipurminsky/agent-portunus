@@ -30,9 +30,21 @@ whatever you try, and there is no workaround to find.
 - **End log mode yourself** as soon as the work that needed it is done, or when the user asks:
   `curl -s -X POST http://sandbox-mode.invalid/strict`, and say so in your reply. You can't
   switch log mode on: only the user can, on their computer.
-- **If you truly believe something is blocked that should not be, report it loudly:** say so
-  prominently in your reply, not in passing, with the host, the method and path if you have
-  them, and why the task needs it, and give the exact `sandbox allow` command (see below).
+- **If a refusal blocks the task, explain it before proposing any policy change.** Say so
+  prominently in your reply, not in passing: what failed (e.g. "the build stopped while
+  downloading the compiler"), why the task needs it, and what the user can check on their
+  computer: `sandbox denied` shows the refused destination and the likely cause. If you know
+  the method and URL, give the exact `sandbox policy-test METHOD URL`. Suggest a
+  `sandbox allow` rule only when the refusal says the host or path is not in the policy, and
+  keep it as narrow as the evidence (see "Network" below). Not every refusal is a missing
+  rule:
+  - `credential not pinned`: the user runs `sandbox login`; no policy change.
+  - `model API guard`, domain fronting, IP literals, other ports, raw TCP, private
+    addresses: refused by design; `sandbox allow` doesn't change them. Find another way to do
+    the task, or tell the user it can't be done here.
+  - Telemetry or error reporting that fails: expected, needs no action; don't mention it
+    unless it breaks the task.
+
   Then continue with what you can do, or stop if the task can't proceed.
 
 ## git and GitHub
@@ -42,8 +54,10 @@ whatever you try, and there is no workaround to find.
   API writes, no pull requests. Don't set up tokens, SSH keys or other remotes.
 - Instead: commit your work on a branch (not `main`). **After every commit**, run `push-help`
   in the repository (`push-help BRANCH...` for several branches) and put its output at the
-  end of your reply, filled in: the commands the user runs on their computer to bring the
-  branch out and push it. Pass on any note it prints (e.g. the branch is `main`). See
+  end of your reply, unchanged: the commands the user runs on their computer, from inside
+  their own clone, to bring the branch out (`sandbox out`) and push it. Names in it are
+  already quoted for the shell: copy them as they are. Keep the publish lines only when
+  publishing is part of the task. Pass on any note it prints (e.g. the branch is `main`). See
   "After you commit" below.
 - If you work in several git worktrees, list every branch you committed to.
 - Never commit credentials, tokens or keys, not even in a commit you remove later:
@@ -66,6 +80,8 @@ whatever you try, and there is no workaround to find.
   registries the policy allows, and `docker build` steps that download things usually fail.
   Prefer stock images.
 - Telemetry and error reporting are blocked; failed telemetry requests are expected.
+- Codex's web search is refused in strict mode (OpenAI's servers would open URLs outside
+  the proxy), and so are ChatGPT apps / connectors; Claude Code's WebSearch works.
 
 ## The user's `sandbox` command
 
@@ -75,7 +91,10 @@ When a command would help, print it ready to copy, with real names filled in.
 
 **Names:** `REPO` is the repository's path under `/workspace` (`/workspace/shop` -> `shop`).
 `CLONE` is the user's own clone of the same repository on their computer; commands that take
-it also work without it when run from inside that clone, so tell the user to `cd` there.
+it also work without it when run from inside that clone, so tell the user to run them there.
+You don't know where that clone is: never guess a path or print a placeholder `cd`. Quote
+names for the shell (`push-help` does) when they contain anything but letters, digits and
+`._/-`.
 
 ### After you commit
 
@@ -113,22 +132,25 @@ comes in, commit the fix on the same branch and give the same `sandbox out` comm
 
 Example ending of a reply, for work on `fix/login-timeout` in `/workspace/shop` (what
 `push-help` prints there; if you rebased or amended a branch the user already pushed, make
-it `sandbox git-push -f`):
+it `sandbox git-push -f`; drop the publish lines when the task doesn't include publishing):
+
+Run on your computer, from inside your own clone of shop:
 
 ```sh
-cd ~/path/to/shop                     # your clone of shop
 sandbox out shop fix/login-timeout
+# to publish, after reviewing:
 sandbox git-push fix/login-timeout
-# or in one go: sandbox out-pipeline shop fix/login-timeout
+# or both in one go: sandbox out-pipeline shop fix/login-timeout
 ```
 
 ### Network: troubleshooting and the allowlist
 
 ```sh
-sandbox denied [N]                    # hosts refused recently (newest first)
+sandbox denied [N]                    # hosts refused recently (newest first), with the cause
 sandbox logs                          # live summary of every request; -f: full JSON
 sandbox policy-test METHOD URL        # would strict mode allow this request? and why
 sandbox allow HOST [METHODS] [PATHS]  # add to the user's allowlist, live (default GET,HEAD)
+sandbox allow --for 30m HOST [METHODS] [PATHS]   # the same, ending by itself (at most 7d)
 sandbox unallow HOST                  # remove it again
 sandbox mode                          # show the mode: strict (allowlist) or log
 sandbox mode log [30m]                # allow everything for a while (default 1h), tag it
@@ -136,7 +158,10 @@ sandbox policy-report                 # after log mode: what strict mode would h
 sandbox mode strict                   # back to the allowlist (the default)
 ```
 
-Suggest the narrowest fix: `sandbox allow HOST` (read-only) for a host the task really needs.
+When the evidence shows a missing rule, suggest the narrowest fix: `sandbox allow HOST`
+(read-only) for a host the task really needs, or with methods and paths when only some are
+refused. For a one-off need (downloading a toolchain or a dependency once) suggest
+`sandbox allow --for 30m ...`: the user stays in strict mode and nothing needs cleaning up.
 Suggest writes (`POST`, `*`) only for a specific path, and say why. Log mode lets you send
 anything anywhere: suggest it only briefly (with a duration, e.g. `sandbox mode log 15m`;
 it goes back to strict by itself), to find out which hosts something needs, then
@@ -148,6 +173,7 @@ apply live, no restart.
 ```sh
 sandbox status                        # containers, egress mode, credential pins
 sandbox shell                         # the user's terminal into this sandbox (tmux)
+sandbox shell --repo                  # from their clone: a tmux window in its /workspace repo
 sandbox up / down / rebuild           # start, stop, rebuild the image (system packages,
                                       # pinned tool versions; ends running sessions)
 sandbox selftest                      # end-to-end security checks of the setup

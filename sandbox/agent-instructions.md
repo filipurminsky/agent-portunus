@@ -40,8 +40,11 @@ whatever you try, and there is no workaround to find.
 - Clone and fetch public repositories over HTTPS: that works.
 - **Push doesn't work** and there are no credentials here: no `git push`, no `gh`, no GitHub
   API writes, no pull requests. Don't set up tokens, SSH keys or other remotes.
-- Instead: commit your work on a branch (not `main`), and at the end tell the user the branch
-  name(s) and the exact command to bring them out (see "After you commit" below).
+- Instead: commit your work on a branch (not `main`). **After every commit**, run `push-help`
+  in the repository (`push-help BRANCH...` for several branches) and put its output at the
+  end of your reply, filled in: the commands the user runs on their computer to bring the
+  branch out and push it. Pass on any note it prints (e.g. the branch is `main`). See
+  "After you commit" below.
 - If you work in several git worktrees, list every branch you committed to.
 - Never commit credentials, tokens or keys, not even in a commit you remove later:
   `sandbox git-push` scans every commit (and its message) and refuses to push them.
@@ -99,15 +102,24 @@ sandbox git-push -f BRANCH            # after you rebased or amended an already 
 gh pr create --head BRANCH --fill     # their own gh, on their computer
 ```
 
+Or both in one go (same checks; it still shows each branch and asks before pushing):
+
+```sh
+sandbox out-pipeline REPO BRANCH [BRANCH...]   # out, then git-push (-f as for git-push)
+```
+
 `-f` uses force-with-lease and never force-pushes the default branch. If review feedback
 comes in, commit the fix on the same branch and give the same `sandbox out` command again.
 
-Example ending of a reply, for work on `fix/login-timeout` in `/workspace/shop`:
+Example ending of a reply, for work on `fix/login-timeout` in `/workspace/shop` (what
+`push-help` prints there; if you rebased or amended a branch the user already pushed, make
+it `sandbox git-push -f`):
 
 ```sh
 cd ~/path/to/shop                     # your clone of shop
 sandbox out shop fix/login-timeout
 sandbox git-push fix/login-timeout
+# or in one go: sandbox out-pipeline shop fix/login-timeout
 ```
 
 ### Network: troubleshooting and the allowlist

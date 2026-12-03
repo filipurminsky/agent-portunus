@@ -255,13 +255,14 @@ ENV CLAUDE_CONFIG_DIR=/home/agent/.claude \
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY sync-dotfiles /usr/local/bin/sync-dotfiles
+COPY push-help /usr/local/bin/push-help
 # Instructions for the agents about the sandbox. Claude Code: managed CLAUDE.md, loaded in
 # every session, root-owned. Codex has no system-wide file: sync-dotfiles puts the same text
 # into $CODEX_HOME/AGENTS.md (agent-writable volume) on every start.
 COPY agent-instructions.md /etc/claude-code/CLAUDE.md
 COPY agent-instructions.md /etc/sandbox/AGENTS.md
 COPY nvm.bash /etc/sandbox/nvm.bash
-RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/sync-dotfiles \
+RUN chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/sync-dotfiles /usr/local/bin/push-help \
     && chmod 644 /etc/claude-code/CLAUDE.md /etc/sandbox/AGENTS.md /etc/sandbox/nvm.bash
 
 WORKDIR /workspace

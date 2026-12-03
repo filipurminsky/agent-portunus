@@ -5,7 +5,7 @@
 ```sh
 python3 proxy/test_policy.py          # policy engine + shipped-policy expectations
 bash -n bin/sandbox                   # wrapper syntax
-shellcheck -S warning bin/sandbox bin/selftest.sh sandbox/entrypoint.sh sandbox/sync-dotfiles
+shellcheck -S warning bin/sandbox bin/selftest.sh sandbox/entrypoint.sh sandbox/sync-dotfiles sandbox/push-help
 python3 proxy/policy.py --check policy/strict.policy   # no Docker at all
 # These two run the proxy's Python in a container: they need a Docker daemon (Colima: VM up)
 bin/sandbox policy-check              # validate strict.policy + local.policy (rules per group, errors)

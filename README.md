@@ -96,6 +96,7 @@ cd ~/git/repo
 sandbox out --lazygit        # sandbox/feature + local branch feature, then opens lazygit
 sandbox out --all            # every sandbox branch with new commits (several branches)
 sandbox git-push feature     # or push from lazygit; shows the commits, asks, pushes
+sandbox out-pipeline         # out, then git-push in one go (still shows the commits, asks)
 ```
 
 The full loop (review feedback, after the merge, shell completion) is in

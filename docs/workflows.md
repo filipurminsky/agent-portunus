@@ -170,6 +170,11 @@ macOS and Windows both would be one file in everyone's clone), or that matches a
 a commit id. It is a plain push from your clone, with your credentials and hooks; a
 non-fast-forward is refused by the remote. With one `sandbox/*` branch, BRANCH is optional.
 
+`sandbox out-pipeline [--all] [-y] [-f] [--allow-leaks] [REPO] [CLONE] [BRANCH...]` does both
+in one go: `out` with the same arguments, then `git-push` for each branch that came out. Every
+check of both still runs, and each branch is still shown and asked about (unless `-y`). From
+a script without a terminal it stops at the question, after `out`.
+
 `-f` force-pushes, e.g. after the agent rebased or amended a branch you already pushed. It
 uses `--force-with-lease`: refused if the remote branch moved since your last fetch (someone
 else pushed; `git fetch`, review, retry), and it lists the remote commits it would replace

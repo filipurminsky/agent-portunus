@@ -46,6 +46,7 @@ _sandbox() {
     'out:bring sandbox commits out into a host clone'
     'export:bundle a sandbox repo into bundles/'
     'git-push:push a branch brought out from the sandbox'
+    'out-pipeline:out, then git-push the branches that came out'
     'check:scan a sandbox repo for hooks and config'
     'mode:show or switch the egress mode'
     'shell-init:shell code that stops git under the sandbox dir'
@@ -78,6 +79,13 @@ _sandbox() {
         _alternative 'opts:option:(--all --lazygit)' 'repos:sandbox repo:_sandbox_repos' 'clones:host clone:_files -/'
       elif (( $#args == 1 )) && ! _sandbox_is_clone $args[1]; then _files -/
       else _message 'ref'; fi ;;
+    out-pipeline)
+      args=(${args:#-a}); args=(${args:#--all}); args=(${args:#-y}); args=(${args:#--yes})
+      args=(${args:#-f}); args=(${args:#--force}); args=(${args:#--allow-leaks})
+      if (( $#args == 0 )); then
+        _alternative 'opts:option:(--all -y -f --allow-leaks)' 'repos:sandbox repo:_sandbox_repos' 'clones:host clone:_files -/'
+      elif (( $#args == 1 )) && ! _sandbox_is_clone $args[1]; then _files -/
+      else _message 'branch'; fi ;;
     git-push)
       args=(${args:#-y}); args=(${args:#--yes}); args=(${args:#-f}); args=(${args:#--force})
       if (( $#args == 0 )); then

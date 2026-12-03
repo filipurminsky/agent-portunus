@@ -431,7 +431,7 @@ st_repos() {
 
 st_repos_run() {
   local name="$1" t="$2" src="$2/src" dst="$2/dst" gf="$2/gitfile" mark="$2/pwned"
-  local fired="/tmp/$1-fired" out h1 h2 ha hx
+  local fired="/tmp/$1-fired" out h1 h2 ha hx hp
   { st_hgit init -q "$src" && st_hgit -C "$src" symbolic-ref HEAD refs/heads/main \
       && echo one > "$src/f" && st_hgit -C "$src" add f && st_hgit -C "$src" commit -q -m one \
       && h1=$(st_hgit -C "$src" rev-parse HEAD); } >/dev/null 2>&1 \
@@ -443,6 +443,8 @@ st_repos_run() {
   st_is "in: the sandbox repo commits as the host clone does (user.email)" \
     "$(st_agent "$name" 'git config --local user.email' 2>&1 || true)" "$(hgit -C "$src" config user.email || true)"
 
+  st_is "push-help prints the host commands for this repo" \
+    "$(st_agent "$name" 'push-help 2>/dev/null | grep -c "^sandbox out $1 "' "$name" 2>&1 || true)" 1
   # The agent commits, then plants traps. Each one touches the host marker (no such directory
   # in the container) and a container-only control file.
   ha=$(st_agent "$name" '
@@ -504,6 +506,20 @@ st_repos_run() {
   else st_bad "out: no arguments, from inside the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
   if out=$(cd "$dst/sub" && "$ROOT/bin/sandbox" git-push -y main 2>&1 </dev/null); then st_ok "git-push: no CLONE, from inside the host clone"
   else st_bad "git-push: no CLONE, from inside the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  # out-pipeline: out, then git-push; still asks without -y (after out has run).
+  hp=$(st_agent "$name" '
+    set -eu; g() { git -c core.hooksPath=/dev/null -c user.name=agent -c user.email=agent@sandbox.local -c commit.gpgsign=false "$@"; }
+    g switch -q -c pipe-x; echo p >> f; g commit -q -a -m p; g rev-parse HEAD; g switch -q main' 2>&1 || true)
+  hp=$(grep -E '^[0-9a-f]{40,64}$' <<<"$hp" | head -n 1 || true)
+  st_cli_refuses "out-pipeline: brings out, then asks before pushing (no terminal, no -y)" "Not a terminal" \
+    out-pipeline "$name" "$dst" pipe-x
+  st_is "out-pipeline: ...sandbox/pipe-x brought out, nothing pushed" \
+    "$(hgit -C "$dst" rev-parse -q --verify refs/remotes/sandbox/pipe-x 2>/dev/null || true) $(hgit -C "$t/remote.git" for-each-ref refs/heads/pipe-x | wc -l | tr -d ' ')" \
+    "$hp 0"
+  if out=$("$ROOT/bin/sandbox" out-pipeline -y "$name" "$dst" pipe-x 2>&1 </dev/null); then st_ok "out-pipeline -y: ran"
+  else st_bad "out-pipeline -y: ran" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  st_is "out-pipeline -y: the remote's pipe-x is the agent's commit" \
+    "$(hgit -C "$t/remote.git" rev-parse -q --verify refs/heads/pipe-x 2>/dev/null || true)" "$hp"
   # out --all: a new branch comes out, a branch with nothing beyond the remote doesn't.
   hx=$(st_agent "$name" '
     set -eu; g() { git -c core.hooksPath=/dev/null -c user.name=agent -c user.email=agent@sandbox.local -c commit.gpgsign=false "$@"; }
@@ -617,7 +633,7 @@ EOF
   out=$("$ROOT/bin/sandbox" out "$name" "$dst" origin/main sandbox/feat-y KEEP feat-y 2>&1) \
     || st_bad "out: decoy branches brought out" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"
   st_is "out: no local branch for origin/main, sandbox/feat-y, KEEP; feat-y created" \
-    "$(hgit -C "$dst" for-each-ref --format='%(refname:lstrip=2)' refs/heads | LC_ALL=C sort | tr '\n' ' ')" "feat-x feat-y keep main "
+    "$(hgit -C "$dst" for-each-ref --format='%(refname:lstrip=2)' refs/heads | LC_ALL=C sort | tr '\n' ' ')" "feat-x feat-y keep main pipe-x "
   st_is "out: the checked-out keep is not moved by KEEP" "$(hgit -C "$dst" rev-parse -q --verify refs/heads/keep || true)" "$h1"
   st_is "out: the decoys are in refs/remotes/sandbox/" \
     "$(hgit -C "$dst" for-each-ref --format='%(refname)' refs/remotes/sandbox/origin refs/remotes/sandbox/sandbox | wc -l | tr -d ' ')" 2
@@ -667,9 +683,11 @@ EOF
   # Output from the container (here: the agent's hook during `in`) reaches the terminal sanitized.
   { echo five >> "$src/f" && st_hgit -C "$src" commit -q -a -m five; } >/dev/null 2>&1
   out=$("$ROOT/bin/sandbox" in --as "$name" "$src" 2>&1 || true)
-  st_is "in again: incremental (the bundle sent has prerequisites)" \
-    "$(st_agent "$name" 'LC_ALL=C sed -n "/^\$/q; /^-/p" "$HOME/.cache/sandbox-send/$1.bundle" | grep -c . || true' "$name" 2>&1 \
-       | awk '$1 > 0 {print "yes"}')" yes
+  local hdr
+  hdr=$(st_agent "$name" 'LC_ALL=C sed -n "/^\$/q; p" "$HOME/.cache/sandbox-send/$1.bundle"' "$name" 2>&1 || true)
+  if grep -q '^-' <<<"$hdr"; then st_ok "in again: incremental (the bundle sent has prerequisites)"
+  else st_bad "in again: incremental (the bundle sent has prerequisites)" \
+    "header: $(sanitize <<<"$hdr" | head -n 8 | tr '\n' '|' | cut -c 1-300) in: $(sanitize <<<"$out" | head -n 6 | tr '\n' '|' | cut -c 1-300)"; fi
   if [[ "$out" == *$'\033'* ]]; then st_bad "in: the agent's hook output reaches the terminal sanitized" "ESC in the output"
   elif [[ "$out" == *"]0;selftest"* ]]; then st_ok "in: the agent's hook output reaches the terminal sanitized"
   else st_note "in: the planted hook printed nothing, so sanitizing wasn't exercised"; fi

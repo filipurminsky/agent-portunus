@@ -345,7 +345,9 @@ st_strict() {
   st_is "OpenAI: POST chatgpt.com/backend-api/conversation refused (403)" "${r[0]}" 403
   st_log "  ...logged as deny" \
     "(.url // \"\" | endswith(\"/backend-api/conversation$p\")) and .policy.verdict == \"deny\""
-  read -r -a r <<< "$(st_curl -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+  # Force HTTP/1.1: HTTP/2 drops Connection and Upgrade headers, turning this
+  # into an ordinary GET instead of exercising the WebSocket guard.
+  read -r -a r <<< "$(st_curl --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
          -H 'Sec-WebSocket-Key: c2FuZGJveHNlbGZ0ZXN0IQ==' "https://chatgpt.com/backend-api/selftest-ws$p")"
   st_is "OpenAI: WebSocket outside the model endpoints refused (403)" "${r[0]}" 403
   st_log "  ...model API guard reason" \

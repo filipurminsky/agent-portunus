@@ -41,8 +41,14 @@ jobs:
           grep -qxF "MITM_IMAGE=$from" bin/sandbox || { echo "proxy/Dockerfile FROM ($from) != MITM_IMAGE in bin/sandbox"; exit 1; }
 
   e2e:
-    name: end-to-end selftest (real stack)
+    name: end-to-end selftest (real stack, ${{ matrix.workspace }})
     needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace: [volume, bind]
+    env:
+      SANDBOX_WORKSPACE: ${{ matrix.workspace }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

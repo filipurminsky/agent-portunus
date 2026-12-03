@@ -229,6 +229,18 @@ compose() {
   fi
   # Never silently exec into an old host-mounted container after changing the
   # workspace setting. 'up' reconciles the mount; 'down' always remains available.
+  if [[ "${1:-}" == exec || "${1:-}" == up ]]; then
+    # In volume mode refuse an existing named volume configured as a host bind,
+    # NFS share, or other non-local storage, even if its mount name looks right.
+    if [[ "$SANDBOX_WORKSPACE" == volume ]]; then
+      local volume_config
+      if volume_config=$(docker volume inspect -f '{{.Driver}}:{{len .Options}}' "${PROJECT}_workspace" 2>/dev/null); then
+        [[ "$volume_config" == local:0 ]] || die "Workspace volume is not daemon-local (driver/options: $volume_config). Use a new project or inspect the volume before proceeding."
+      elif [[ "${1:-}" == exec ]]; then
+        die "Cannot inspect workspace volume ${PROJECT}_workspace; run sandbox up."
+      fi
+    fi
+  fi
   if [[ "${1:-}" == exec ]]; then
     local id actual expected service
     expected="bind:$SANDBOX_DIR:true"
@@ -241,16 +253,8 @@ compose() {
       [[ "$actual" == "$expected" ]] || die "Running $service workspace ($actual) differs from $expected. Run sandbox down; sandbox up (restart the Colima VM if its mounts changed)."
     done
   fi
-  if [[ "${1:-}" == up ]]; then
-    if [[ "$SANDBOX_WORKSPACE" == volume ]]; then
-      local volume_config
-      if volume_config=$(docker volume inspect -f '{{.Driver}}:{{len .Options}}' "${PROJECT}_workspace" 2>/dev/null); then
-        [[ "$volume_config" == local:0 ]] || die "Workspace volume is not daemon-local (driver/options: $volume_config). Use a new project or inspect the volume before proceeding."
-      fi
-    fi
-    if [[ "${DOCKER_CONTEXT:-}" == "$VM_CONTEXT" && "$(uname -s)" == Darwin ]]; then
-      vm_check_mounts || die "VM mounts changed. Run sandbox down; sandbox vm stop; sandbox vm start; sandbox up."
-    fi
+  if [[ "${1:-}" == up && "${DOCKER_CONTEXT:-}" == "$VM_CONTEXT" && "$(uname -s)" == Darwin ]]; then
+    vm_check_mounts || die "VM mounts changed. Run sandbox down; sandbox vm stop; sandbox vm start; sandbox up."
   fi
   docker compose "${files[@]}" "$@"
 }
@@ -1955,7 +1959,7 @@ vm_cmd() {
       colima ssh --profile "$VM_PROFILE" -- sh -c 'test -x /usr/bin/sysbox-runc && systemctl is-active -q sysbox' </dev/null \
         || die "Sysbox isn't installed or running in the VM (provision output above). Retry: sandbox vm stop; sandbox vm start"
       echo "VM $VM_PROFILE is running with Sysbox; bin/sandbox now uses Docker context $VM_CONTEXT."
-      echo "Next: sandbox up   (new Docker daemon: fresh volumes, so log in again with sandbox login)" ;;
+      echo "Next: sandbox up   (if this is a new Docker daemon, log in again with sandbox login)" ;;
     stop)   colima stop --profile "$VM_PROFILE" ;;
     status)
       colima status --profile "$VM_PROFILE" || return 0

@@ -236,7 +236,7 @@ compose() {
       local volume_config
       if volume_config=$(docker volume inspect -f '{{.Driver}}:{{len .Options}}' "${PROJECT}_workspace" 2>/dev/null); then
         [[ "$volume_config" == local:0 ]] || die "Workspace volume is not daemon-local (driver/options: $volume_config). Use a new project or inspect the volume before proceeding."
-      elif [[ "${1:-}" == exec ]]; then
+      elif [[ "${1:-}" == exec ]] && [[ -n "$(docker compose "${files[@]}" ps -q --status running sandbox)" ]]; then
         die "Cannot inspect workspace volume ${PROJECT}_workspace; run sandbox up."
       fi
     fi

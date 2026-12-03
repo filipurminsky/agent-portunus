@@ -2,11 +2,11 @@
 
 The sandbox is where code is edited, built, tested and committed. Anything that needs your
 credentials (private clones, push, pull requests) happens on the host, in a clone you own
-outside `~/sandbox`. Code moves between the two as git bundles, which are plain data files.
+outside any agent-controlled host directory. Code moves between the two as git bundles, which are plain data files. The default `/workspace` is a Docker named volume.
 
 | Task | Where | Notes |
 |---|---|---|
-| edit, build, test, run claude / codex | sandbox (`sandbox shell`) | in `/workspace` = `~/sandbox` |
+| edit, build, test, run claude / codex | sandbox (`sandbox shell`) | in `/workspace` (VM-local by default) |
 | `git commit`, branch, rebase, `lazygit` | sandbox | authored with your host `user.name` / `user.email` |
 | clone / fetch a **public** GitHub repo | sandbox | HTTPS, read-only |
 | clone / fetch a **private** repo | host, then `sandbox in` | the sandbox has no git credentials |
@@ -17,7 +17,7 @@ outside `~/sandbox`. Code moves between the two as git bundles, which are plain 
 | databases and other services | a container on the `internal` network | see [Databases and services](#databases-and-services) |
 | `docker`, Testcontainers | sandbox, Colima VM only | the sandbox's own Sysbox daemon; see [Docker inside the sandbox](#docker-inside-the-sandbox-testcontainers) |
 
-Never run git, `gh`, or an IDE that runs git or tasks on its own (VS Code, JetBrains) on the host
+In bind mode, or when dealing with an old host workspace, never run git, `gh`, or an IDE that runs git or tasks on its own (VS Code, JetBrains) on the host
 inside `~/sandbox`, and don't point host agents at it either: the agent controls those repos
 and can plant hooks or config that would run on your Mac. A shell prompt that shows git status
 (oh-my-zsh, starship, ...) counts too: `cd ~/sandbox/repo` alone runs git there, and with it
@@ -132,7 +132,7 @@ sandbox, and start the next branch there from `origin/main`.
 
 `out` runs `git bundle create` in the container, streams the bundle to `bundles/` (at most
 `SANDBOX_BUNDLE_MAX_MB`, default 2048 MiB), verifies it, and fetches the branches you asked
-for into `refs/remotes/sandbox/*` of a clone you own outside `$SANDBOX_DIR`; any other branch
+for into `refs/remotes/sandbox/*` of a host clone you own outside the legacy or bind workspace; any other branch
 in the bundle is ignored. The bundle holds only the commits the clone lacks: its
 prerequisites are commits of the clone's remote-tracking refs, so a saved `out` bundle can
 be fetched again only into that clone (or one that has them). A branch whose commit the clone

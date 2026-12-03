@@ -29,7 +29,7 @@ services:
     volumes:
       # Same path as in the sandbox, so `-v /workspace/...` in tests means the same files.
       # Nothing else from the host: no Docker socket, no other bind mounts.
-      - ${SANDBOX_DIR:-${HOME}/sandbox}:/workspace
+      - ${SANDBOX_WORKSPACE_SOURCE:-workspace}:/workspace
       - ./ca/mitmproxy-ca-cert.pem:/run/mitm-ca.pem:ro
       - docker-data:/var/lib/docker
       - docker-certs-ca:/certs/ca          # TLS CA key: this container only

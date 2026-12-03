@@ -9,7 +9,16 @@ cd "$ROOT"
 
 # Same image and digest as proxy/Dockerfile (CA generation, mitmweb, policy checks).
 MITM_IMAGE=mitmproxy/mitmproxy:12.3.1@sha256:2711066c855659b5af8b1dbb84494ed3eff69b42ece439c60b4fe09a2db829d4
+# The workspace is a daemon-local named volume unless the host explicitly opts in.
+export SANDBOX_WORKSPACE="${SANDBOX_WORKSPACE:-volume}"
+case "$SANDBOX_WORKSPACE" in
+  volume|bind) ;;
+  *) echo "SANDBOX_WORKSPACE must be volume or bind." >&2; exit 1 ;;
+esac
 export SANDBOX_DIR="${SANDBOX_DIR:-$HOME/sandbox}"
+# Retain the legacy path for host-clone exclusion and the optional shell guard even
+# in volume mode. Never create or mount it unless bind mode was selected.
+export SANDBOX_WORKSPACE_SOURCE=workspace
 SANDBOX_DIR_GIVEN="$SANDBOX_DIR"   # before validate_sandbox_dir resolves symlinks (shell-init)
 USER_UID="$(id -u)"; USER_GID="$(id -g)"; export USER_UID USER_GID
 # --includes: the identity often lives in an included file (include.path ~/.gitconfig.local).
@@ -115,9 +124,12 @@ validate_sandbox_dir() {
   [[ "$SANDBOX_DIR" != *[:,$'\n']* ]] || die "SANDBOX_DIR must not contain ':', ',' or newlines."
   c=$(canon_path "$SANDBOX_DIR") || die "Can't resolve SANDBOX_DIR=$SANDBOX_DIR."
   check_sandbox_path "$c"
-  mkdir -p "$c"
-  c=$(cd "$c" && pwd -P) || die "Can't resolve SANDBOX_DIR=$c."
-  check_sandbox_path "$c"
+  if [[ "$SANDBOX_WORKSPACE" == bind ]]; then
+    mkdir -p "$c"
+    c=$(cd "$c" && pwd -P) || die "Can't resolve SANDBOX_DIR=$c."
+    check_sandbox_path "$c"
+    export SANDBOX_WORKSPACE_SOURCE="$c"
+  fi
   export SANDBOX_DIR="$c"; SANDBOX_DIR_OK=1
 }
 
@@ -214,6 +226,35 @@ compose() {
     files+=(-f .managed.override.yml)
   else
     rm -f .managed.override.yml
+  fi
+  # Never silently exec into an old host-mounted container after changing the
+  # workspace setting. 'up' reconciles the mount; 'down' always remains available.
+  if [[ "${1:-}" == exec || "${1:-}" == up ]]; then
+    # In volume mode refuse an existing named volume configured as a host bind,
+    # NFS share, or other non-local storage, even if its mount name looks right.
+    if [[ "$SANDBOX_WORKSPACE" == volume ]]; then
+      local volume_config
+      if volume_config=$(docker volume inspect -f '{{.Driver}}:{{len .Options}}' "${PROJECT}_workspace" 2>/dev/null); then
+        [[ "$volume_config" == local:0 ]] || die "Workspace volume is not daemon-local (driver/options: $volume_config). Use a new project or inspect the volume before proceeding."
+      elif [[ "${1:-}" == exec ]] && [[ -n "$(docker compose "${files[@]}" ps -q --status running sandbox)" ]]; then
+        die "Cannot inspect workspace volume ${PROJECT}_workspace; run sandbox up."
+      fi
+    fi
+  fi
+  if [[ "${1:-}" == exec ]]; then
+    local id actual expected service
+    expected="bind:$SANDBOX_DIR:true"
+    [[ "$SANDBOX_WORKSPACE" != volume ]] || expected="volume:${PROJECT}_workspace:true"
+    for service in sandbox docker; do
+      [[ "$service" != docker || "$DIND" == 1 ]] || continue
+      id=$(docker compose "${files[@]}" ps -q --status running "$service") || return 1
+      [[ -n "$id" ]] || continue
+      actual=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Type}}:{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}:{{.RW}}{{end}}{{end}}' "$id") || return 1
+      [[ "$actual" == "$expected" ]] || die "Running $service workspace ($actual) differs from $expected. Run sandbox down; sandbox up (restart the Colima VM if its mounts changed)."
+    done
+  fi
+  if [[ "${1:-}" == up && "${DOCKER_CONTEXT:-}" == "$VM_CONTEXT" && "$(uname -s)" == Darwin ]]; then
+    vm_check_mounts || die "VM mounts changed. Run sandbox down; sandbox vm stop; sandbox vm start; sandbox up."
   fi
   docker compose "${files[@]}" "$@"
 }
@@ -715,6 +756,23 @@ sanitize() { LC_ALL=C tr -d '\000-\010\013-\037\177'; }
 # from SANDBOX_DIR.
 sandbox_rel() {
   local p="$1" c
+  if [[ "$SANDBOX_WORKSPACE" == volume ]]; then
+    case "$p" in
+      /workspace|/workspace/|.) p=. ;;
+      /workspace/*) p="${p#/workspace/}" ;;
+      /*) die "Use a repository name or /workspace/NAME in volume mode, not a host path." ;;
+    esac
+    # Paths become container arguments only, never host filesystem paths.
+    [[ "$p" == . || "$p" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$ ]] \
+      || die "Invalid workspace path: $(printf '%s' "$p" | sanitize)"
+    compose exec -T -u agent sandbox sh -c '
+      p=$(realpath -e -- "/workspace/$1") || exit 1
+      [ -d "$p" ] || exit 1
+      case "$p" in /workspace|/workspace/*) ;; *) exit 1 ;; esac
+    ' _ "$p" </dev/null >/dev/null 2>&1 || die "Not a directory inside the running /workspace: $p (check sandbox status or run sandbox up)."
+    printf '%s\n' "$p"
+    return
+  fi
   if [[ "$p" != /* ]]; then
     if [[ "$ORIG_PWD" == "$SANDBOX_DIR" || "$ORIG_PWD" == "$SANDBOX_DIR"/* ]]; then p="$ORIG_PWD/$p"; else p="$SANDBOX_DIR/$p"; fi
   fi
@@ -726,12 +784,19 @@ sandbox_rel() {
   esac
 }
 
-# Advisory scan of a sandbox repo for config/hooks that would run code if host git touched
-# it. Host git is never run inside the repo: git dir and config files are located by hand and
-# only read with `git config --file`.
+# Advisory scan runs entirely inside the sandbox, even in bind mode.
+# The agent can tamper with its result; this is not a security gate.
 check_repo() {
-  local rel dir dg gd common t f out names n bad=0
-  rel=$(sandbox_rel "${1:?usage: sandbox check REPO}"); dir="$SANDBOX_DIR/$rel"
+  local rel
+  rel=$(sandbox_rel "${1:?usage: sandbox check REPO}") || return 1
+  compose exec -T -u agent sandbox bash -c "$(declare -f sanitize check_repo_path)
+SANDBOX_DIR=/workspace
+check_repo_path \"\$1\"" _ "$rel" </dev/null 2>&1 | sanitize
+}
+
+check_repo_path() {
+  local rel="$1" dir dg gd common t f out names n bad=0
+  dir="$SANDBOX_DIR/$rel"
   dg="$dir/.git"
   if [[ -L "$dg" ]]; then
     echo "!! .git is a symlink -> $(readlink "$dg" | sanitize)"; bad=1
@@ -1034,7 +1099,7 @@ sandbox_shell() {
         echo >&2
         if [[ $# -eq 1 ]]; then echo "  sandbox in $(shq "$HOST_CLONE")" >&2; else echo "  sandbox in" >&2; fi
         echo >&2
-        if [[ -e "$SANDBOX_DIR/$name" ]]; then
+        if running && compose exec -T -u agent sandbox test -e "/workspace/$name" </dev/null 2>/dev/null; then
           echo "(/workspace/$name exists already: if it isn't this repository, use sandbox in --as OTHER-NAME)" >&2
         fi
         if [[ $# -eq 1 ]]; then echo "then: sandbox shell --repo $(shq "$HOST_CLONE")" >&2
@@ -1379,7 +1444,12 @@ $usage"
       set -- "$@" "refs/heads/$b"; shift
     done
   fi
-  rel=$(sandbox_rel "$SANDBOX_DIR/$rel") || exit 1   # also a recorded one: still inside, still there
+  # A recorded repo is relative to the workspace, never to the host clone.
+  if [[ "$SANDBOX_WORKSPACE" == volume ]]; then
+    rel=$(sandbox_rel "/workspace/$rel") || exit 1
+  else
+    rel=$(sandbox_rel "$SANDBOX_DIR/$rel") || exit 1
+  fi
   require_git_fsck
   out_transfer "$c" "$rel" "$@"
   record_repo "$c" "$rel"
@@ -1752,8 +1822,9 @@ repo_in() {
 }
 
 # --- Colima VM -------------------------------------------------------------------------------
-# The VM mounts only what the containers bind-mount: the workspace and ca/, logs/, state/
-# writable; policy/, proxy/ and the dotfile dirs read-only. Not the checkout itself, so a
+# The VM mounts only what the containers bind-mount: ca/, logs/, state/ writable
+# (the workspace only in opt-in bind mode); policy/, proxy/ and dotfile dirs read-only.
+# Not the checkout itself, so a
 # process that escapes into the VM can't rewrite bin/sandbox or anything else the host runs.
 
 # Colima's config dir: same lookup order as Colima.
@@ -1765,7 +1836,8 @@ colima_dir() {
 
 # "PATH<TAB>w|ro" per line. Paths as compose resolves them ($HOME as set, not canonicalized).
 vm_mounts() {
-  printf '%s\tw\n' "$SANDBOX_DIR" "$ROOT/ca" "$ROOT/logs" "$ROOT/state"
+  [[ "$SANDBOX_WORKSPACE" != bind ]] || printf '%s\tw\n' "$SANDBOX_DIR"
+  printf '%s\tw\n' "$ROOT/ca" "$ROOT/logs" "$ROOT/state"
   printf '%s\tro\n' "$ROOT/policy" "$ROOT/proxy" \
     "$HOME/.config/nvim" "$HOME/.config/tmux" "$HOME/.config/lazygit"
   # The whole yazi dir (VM mounts are directories); containers still get only YAZI_ENTRIES.
@@ -1887,7 +1959,7 @@ vm_cmd() {
       colima ssh --profile "$VM_PROFILE" -- sh -c 'test -x /usr/bin/sysbox-runc && systemctl is-active -q sysbox' </dev/null \
         || die "Sysbox isn't installed or running in the VM (provision output above). Retry: sandbox vm stop; sandbox vm start"
       echo "VM $VM_PROFILE is running with Sysbox; bin/sandbox now uses Docker context $VM_CONTEXT."
-      echo "Next: sandbox up   (new Docker daemon: fresh volumes, so log in again with sandbox login)" ;;
+      echo "Next: sandbox up   (if this is a new Docker daemon, log in again with sandbox login)" ;;
     stop)   colima stop --profile "$VM_PROFILE" ;;
     status)
       colima status --profile "$VM_PROFILE" || return 0
@@ -1929,8 +2001,8 @@ Usage: sandbox <command>
                 mode file by switching modes for a few seconds, then restores the mode
   down          stop everything (volumes / logins kept)
   vm [start|stop|status|delete]
-                macOS: a dedicated Colima VM ($VM_PROFILE) that mounts only the workspace and
-                what the stack needs, with Sysbox for Docker inside the sandbox. Once it
+                macOS: a dedicated Colima VM ($VM_PROFILE) that mounts only what the stack
+                needs (no workspace bind by default), with Sysbox for Docker inside it. Once it
                 exists, every command uses it (DOCKER_CONTEXT=desktop-linux: Docker Desktop)
   rebuild       rebuild both images from scratch and restart (pinned versions; bump the ARGs
                 in sandbox/Dockerfile to upgrade). After editing proxy/*.py:
@@ -1976,8 +2048,8 @@ Getting commits out:
                 each branch still shown and asked (unless -y). --all and REPO / CLONE /
                 BRANCH as for out; -y, -f, --allow-leaks as for git-push
   check REPO    advisory scan of a sandbox repo for hooks/config that would run code in host git
-  REPO is a directory under \$SANDBOX_DIR (relative paths: from there, or from the current
-  directory if you are inside it).
+  REPO is a name relative to /workspace, or an absolute /workspace/NAME path in volume
+  mode. In bind mode use a path under \$SANDBOX_DIR (relative paths from there or cwd).
 
 Egress policy (policy/strict.policy, shipped + policy/local.policy, yours, gitignored):
   mode [strict | log [DURATION]]
@@ -2004,8 +2076,11 @@ Credential pinning (Anthropic/OpenAI hosts accept only your own pinned logins):
   pins [clear]             list pinned credential hashes; clear = remove all (restarts proxy)
 
 Environment:
-  SANDBOX_DIR=DIR   workspace (default ~/sandbox); refused if it is or contains ~ or this
-                    checkout, or overlaps ~/.ssh, ~/.aws, ~/.config, ~/Library, ...
+  SANDBOX_WORKSPACE=volume|bind  volume (default): daemon-local named volume, no host workspace
+                    mount. bind: explicit opt-in to a host directory. Keep the setting for all
+                    commands; switch with down/up and restart Colima to change its mounts.
+  SANDBOX_DIR=DIR   bind-mode directory (default ~/sandbox); refused if it is or contains ~
+                    or this checkout, or overlaps ~/.ssh, ~/.aws, ~/.config, ~/Library, ...
   COMPOSE_PROJECT_NAME=NAME   project (default agent-portunus): containers, volumes (logins),
                     image tags and the Colima VM. A second checkout needs its own; refused if
                     the name belongs to another checkout
@@ -2024,7 +2099,7 @@ Environment:
   FLOW_FILE=/logs/flows.mitm   with up: record full flows for "sandbox web". UNREDACTED: tokens,
                     API keys and bodies are written to logs/; delete the file when done
 
-Sandbox dir: $SANDBOX_DIR   Egress mode: $(current_mode)   (strict is the default)
+Workspace: $SANDBOX_WORKSPACE (${SANDBOX_WORKSPACE_SOURCE})   Egress mode: $(current_mode)   (strict is the default)
 EOF
 }
 
@@ -2043,7 +2118,8 @@ case "$cmd" in
   web)     docker run --rm -it -p 127.0.0.1:8081:8081 -v "$ROOT/logs:/logs:ro" \
              --user "$USER_UID:$USER_GID" -e HOME=/tmp --entrypoint mitmweb "$MITM_IMAGE" \
               --web-host 0.0.0.0 --no-web-open-browser -n -r /logs/flows.mitm ;;
-  status)  compose ps; echo; echo "egress mode: $(current_mode)"
+  status)  compose ps; echo; echo "workspace: $SANDBOX_WORKSPACE ($SANDBOX_WORKSPACE_SOURCE -> /workspace)"
+           echo "egress mode: $(current_mode)"
            show_temporary
            echo "credential pins: $(pin_count), login window $(window_state)"
            if [[ -n "${SANDBOX_GIT_GUARD:-}" ]]; then echo "shell git guard: on (git refuses to run in $SANDBOX_DIR)"

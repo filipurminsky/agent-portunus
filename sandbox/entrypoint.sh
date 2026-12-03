@@ -22,7 +22,9 @@ fi
 
 # Named volumes: make sure the agent owns their roots. Skip any path that is (or goes
 # through) a symlink, so a planted link can't turn this into chown-anything-as-root.
-for d in /home/agent/.claude /home/agent/.codex /home/agent/.local/share/nvim /home/agent/.history; do
+# Do not chown the host directory in opt-in bind mode.
+for d in /home/agent/.claude /home/agent/.codex /home/agent/.local/share/nvim /home/agent/.history /workspace; do
+  if [ "$d" = /workspace ] && [ "${SANDBOX_WORKSPACE:-volume}" != volume ]; then continue; fi
   if [ -L "$d" ] || [ ! -d "$d" ] || [ "$(readlink -f "$d")" != "$d" ]; then
     echo "entrypoint: WARNING $d is not a plain directory; not touching it" >&2
     continue

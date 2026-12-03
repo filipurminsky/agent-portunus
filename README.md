@@ -1,6 +1,6 @@
 # agent-portunus
 
-A Docker sandbox for running Claude Code and Codex. The agent works in `~/sandbox`.
+A Docker sandbox for running Claude Code and Codex. The agent works in `/workspace`, a VM-local Docker volume by default.
 Internet traffic passes through a proxy that enforces an allowlist, pins model
 credentials, and logs requests. Git bundles carry commits between the sandbox and
 your host clone.
@@ -37,7 +37,8 @@ The model doesn't have to be malicious for that to go wrong:
 
 ### What agent-portunus gives you
 
-- **The agent sees one directory.** `~/sandbox` is mounted at `/workspace`. Your home
+- **The agent sees one workspace.** `/workspace` is a Docker named volume by default,
+  stored inside the Docker VM on macOS, not a host directory. Your home
   directory, keys, cloud configs, Docker socket and other projects are simply not there.
 - **No direct route to the internet.** The sandbox sits on a network with no way out
   except a TLS-inspecting proxy. In strict mode only an allowlist of package registries,
@@ -58,9 +59,9 @@ The model doesn't have to be malicious for that to go wrong:
   tmux, lazygit and yazi config mounted read-only, and `sandbox allow` or a time-limited
   log mode when a task needs a host the allowlist doesn't have.
 
-The result: you can give the agent full autonomy inside the box, and the worst a bad day
-looks like is a messy `~/sandbox` and an entry in the audit log, not a leaked key or a
-wiped home directory.
+The result: you can give the agent autonomy inside the box while reducing the blast radius
+of a compromised agent. This is not a guarantee against credential theft, exfiltration or
+host compromise.
 
 No sandbox makes an agent safe on its own. The model APIs it needs remain a channel, and
 whatever you push still deserves a review. The [caveats](docs/security.md#caveats) list
@@ -69,13 +70,14 @@ what is left, so you know exactly where the boundary is.
 ```mermaid
 flowchart LR
   subgraph host["Mac host"]
-    ws["~/sandbox"]
+    clone["Trusted host clone"]
     dot["~/.config/{nvim,tmux,tmux-which-key,lazygit,yazi}"]
     pol["policy/ and state/"]
     log[("logs/http-audit.jsonl")]
   end
 
   subgraph vm["Linux VM: Colima or Docker Desktop"]
+    ws[("workspace volume")]
     subgraph internal["internal network: no route outside"]
       sb["sandbox<br/>Ubuntu 24.04<br/>claude / codex"]
       px["proxy<br/>mitmproxy<br/>TLS inspection + policy"]
@@ -85,7 +87,9 @@ flowchart LR
 
   inet(("internet"))
 
+  clone <-->|"Git bundles"| sb
   ws -- "read-write, /workspace" --> sb
+  ws -.->|"same workspace"| dk
   dot -- "read-only" --> sb
   sb -- "HTTP(S) via proxy only" --> px
   sb -.->|"Docker API (TLS)"| dk
@@ -161,7 +165,9 @@ The full loop (review feedback, after the merge, shell completion) is in
 [docs/workflows.md](docs/workflows.md#commit-push-open-a-pull-request).
 
 Run `sandbox logs` on the host to see recent requests. Use `sandbox down` when
-finished. Your workspace and logins persist across restarts.
+finished. Your workspace and logins persist across restarts and `sandbox down`.
+Existing users: the old `~/sandbox` is not migrated or deleted automatically. See
+[workspace modes and migration](docs/setup.md#workspace-modes-and-migration).
 
 ## What the sandbox can access
 
@@ -170,9 +176,9 @@ finished. Your workspace and logins persist across restarts.
 - Approved model APIs can receive source code in strict mode. Switching to
   `log` mode permits requests to any public destination.
 - Run host Git and IDEs that automatically execute Git or project tasks only in
-  your host-owned clone. The agent controls the files and Git configuration inside
-  `~/sandbox`. That includes shell prompts that show Git status (oh-my-zsh, starship,
-  ...): there, `cd ~/sandbox/repo` alone runs Git in the agent's repo. Add
+  your host-owned clone. In optional bind mode (or an old workspace left on the host),
+  the agent controls the files and Git configuration inside `~/sandbox`. Shell prompts
+  that show Git status can execute repository configuration. Add
   `eval "$(sandbox shell-init)"` to `~/.zshrc` so Git refuses to run there (see
   [workflows](docs/workflows.md)).
 

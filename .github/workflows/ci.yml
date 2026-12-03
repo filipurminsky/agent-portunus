@@ -41,8 +41,14 @@ jobs:
           grep -qxF "MITM_IMAGE=$from" bin/sandbox || { echo "proxy/Dockerfile FROM ($from) != MITM_IMAGE in bin/sandbox"; exit 1; }
 
   e2e:
-    name: end-to-end selftest (real stack)
+    name: end-to-end selftest (real stack, ${{ matrix.workspace }})
     needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace: [volume, bind]
+    env:
+      SANDBOX_WORKSPACE: ${{ matrix.workspace }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -55,6 +61,13 @@ jobs:
         run: bin/sandbox policy-selftest
       - name: Selftest, all modes
         run: bin/sandbox selftest --modes
+      - name: Workspace persists across down and up
+        run: |
+          docker compose exec -T -u agent sandbox sh -c 'printf "%s" persistence-test > /workspace/.ci-persistence'
+          bin/sandbox down
+          bin/sandbox up
+          test "$(docker compose exec -T -u agent sandbox cat /workspace/.ci-persistence)" = persistence-test
+          docker compose exec -T -u agent sandbox rm /workspace/.ci-persistence
       - name: Diagnostics
         if: failure()
         run: |

@@ -17,8 +17,8 @@ sandbox vm status            # what the VM mounts from your Mac
 
 Why it is stricter than Docker Desktop:
 
-- **The VM itself sees only what the stack mounts:** `~/sandbox` (or your `SANDBOX_DIR`) and
-  this checkout's `ca/`, `logs/`, `state/` read-write; `policy/`, `proxy/` and your nvim, tmux,
+- **The VM itself sees only what the stack mounts:** this checkout's `ca/`, `logs/`,
+  `state/` read-write (plus the workspace directory only in opt-in bind mode); `policy/`, `proxy/` and your nvim, tmux,
   lazygit, yazi, tmux-which-key config dirs read-only; the managed-settings dir if present. Not your home
   folder, not the rest of this checkout (so an escape into the VM can't rewrite
   `bin/sandbox`). Docker Desktop's file sharing only limits what containers can mount. One
@@ -34,10 +34,63 @@ Notes:
   `agent-portunus`), so a second checkout with its own project name gets its own VM.
 - `SANDBOX_VM_CPUS`, `SANDBOX_VM_MEMORY`, `SANDBOX_VM_DISK` (defaults 6, 16 GiB, 100 GiB) are
   applied by `sandbox vm start`.
-- Changing `SANDBOX_DIR` means different mounts: `sandbox down; sandbox vm stop; sandbox vm
-  start`. `vm start` and `selftest` compare the VM's actual mounts with what's needed.
+- Switching workspace modes or changing the bind directory means different mounts. See the
+  migration steps below. `vm start`, `up` and `selftest` compare actual VM mounts with what's needed.
 - To use Docker Desktop again for one command: `DOCKER_CONTEXT=desktop-linux sandbox ...`; for
   good: `sandbox vm delete` (deletes the VM and its volumes).
+
+## Workspace modes and migration
+
+The default is `SANDBOX_WORKSPACE=volume`: the project-scoped Docker named volume
+`<project>_workspace` is mounted at `/workspace` in the sandbox and, when enabled,
+the Sysbox Docker service. On macOS the data stays inside the Docker VM; on native
+Linux it stays in Docker-managed storage on the daemon host. It persists across
+container rebuilds, restarts and `sandbox down`. Deleting the volume or Colima VM
+deletes this data. It is not a backup.
+
+Use `sandbox in`, `sandbox out`, `sandbox shell --repo` and `sandbox exec` as before.
+Explicit sandbox repository arguments are names relative to `/workspace` (e.g. `repo`)
+or absolute container paths (e.g. `/workspace/repo`), not host paths.
+
+**Migrating an existing host workspace on macOS:** before switching, stop agent work
+and export any commits you need from the old workspace. If using the updated wrapper
+with the old containers, explicitly select bind mode first:
+
+```sh
+export SANDBOX_WORKSPACE=bind
+# export SANDBOX_DIR=/path/to/old/workspace  # only if you used a custom path
+cd ~/git/repo
+sandbox out --all             # review and preserve required commits in your trusted clone
+sandbox down
+sandbox vm stop               # Colima only
+unset SANDBOX_WORKSPACE
+sandbox vm start              # Colima only: removes old workspace mount
+sandbox up
+sandbox in
+sandbox selftest
+```
+
+Repeat the export/import for each repository. Uncommitted changes, untracked files and
+other workspace data are **not** migrated by Git bundles: commit or separately preserve
+anything needed before switching. The old directory is left intact and is no longer
+mounted by default. Do not execute agent-controlled files from it on the host.
+For Docker Desktop or Linux, omit the `sandbox vm` commands.
+
+**Opt-in host bind mount:** set the following in your shell or a dedicated shell
+configuration, consistently for all sandbox commands:
+
+```sh
+export SANDBOX_WORKSPACE=bind
+export SANDBOX_DIR="$HOME/sandbox"
+sandbox down
+sandbox vm stop               # Colima only
+sandbox vm start              # Colima only
+sandbox up
+```
+
+The bind directory and named volume are independent; switching never copies or deletes
+either. Using the named volume is recommended because host IDEs, shells and Git tools
+cannot accidentally open agent-controlled workspace files through a host bind mount.
 
 ## Recommended Docker Desktop settings
 
@@ -46,7 +99,7 @@ Notes:
 file (yours, or one an agent talked you into) could mount your whole home folder. Narrow it in
 Settings → Resources → File sharing to what this project mounts:
 
-- `~/sandbox` (or your `SANDBOX_DIR`)
+- `~/sandbox` (or your `SANDBOX_DIR`), only in opt-in bind mode
 - this checkout's `ca/`, `policy/`, `logs/`, `state/` and `proxy/` (build contexts are sent by
   the Docker client and need no sharing)
 - `~/.config/nvim`, `~/.config/tmux`, `~/.config/lazygit`, `~/.config/yazi`,
@@ -85,7 +138,7 @@ the sandbox on the internal network only with no route, DNS or direct connection
 capabilities/mounts/limits, owner-only `logs/`, `ca/` and `state/`, on Colima the host paths
 the VM mounts and the `docker` service's isolation (Sysbox, network, mounts, TLS), the repo
 round trip (`in` with a throwaway repo, commit and plant git hooks / `core.fsmonitor` as the
-agent, `check`, `out`, `git-push` to a throwaway bare remote, the refusal of clones inside the workspace, and that no planted hook
+agent, `check`, `out`, `git-push` to a throwaway bare remote, workspace mount type and path checks, and that no planted hook
 ran on the host; the repo, `/workspace/selftest-<id>`, is removed afterwards), and then
 real requests from inside the sandbox. Each refusal must appear in the audit log with the expected reason (not in the
 policy, method, plain http, IP literal, port, domain fronting, non-public address). Run it

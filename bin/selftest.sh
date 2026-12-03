@@ -137,7 +137,19 @@ for f in sorted(glob.glob("/addon/*.py")):
   # Mounts: the only writable bind mount is the workspace; read-only ones are known; no
   # Docker socket, no CA key.
   got=$(jq -r '[.[0].Mounts[] | select(.Type == "bind" and .RW) | .Destination] | sort | join(",")' <<<"$sj")
-  st_is "sandbox: writable bind mounts" "$got" /workspace
+  local workspace_bind="" workspace_type=volume
+  if [[ "$SANDBOX_WORKSPACE" == bind ]]; then workspace_bind=/workspace; workspace_type=bind; fi
+  st_is "sandbox: writable bind mounts" "$got" "$workspace_bind"
+  st_is "sandbox: workspace mount type and writable flag" \
+    "$(jq -r '.[] | .Mounts[] | select(.Destination == "/workspace") | .Type + ":" + (.RW|tostring)' <<<"$sj")" "$workspace_type:true"
+  if [[ "$SANDBOX_WORKSPACE" == volume ]]; then
+    st_is "sandbox: project-local named workspace" \
+      "$(jq -r '.[] | .Mounts[] | select(.Destination == "/workspace") | .Name' <<<"$sj")" "${PROJECT}_workspace"
+    st_is "sandbox: local volume driver, no bind options" \
+      "$(docker volume inspect "${PROJECT}_workspace" | jq -r '.[0] | .Driver == "local" and ((.Options // {}) | length == 0)')" true
+  fi
+  st_is "sandbox: agent can write workspace" \
+    "$(compose exec -T -u agent sandbox sh -c 'p=$(mktemp /workspace/.selftest.XXXXXX) && rm -f "$p" && echo yes' </dev/null)" yes
   got=$(jq -r '[.[0].Mounts[] | select(.Type == "bind" and (.RW | not)) | .Destination
                | select((IN("/run/mitm-ca.pem", "/host-config/nvim", "/host-config/tmux",
                             "/host-config/lazygit/config.yml", "/host-config/tmux-which-key/config.yaml",
@@ -257,7 +269,11 @@ st_dind() {
     "$(jq -r '[.[0].HostConfig.PortBindings // {} | to_entries[]] | length' <<<"$dj")" 0
   st_is "docker: bind mounts (rw/ro)" \
     "$(jq -r '[.[0].Mounts[] | select(.Type == "bind") | .Destination + ":" + (if .RW then "rw" else "ro" end)] | sort | join(",")' <<<"$dj")" \
-    "/run/mitm-ca.pem:ro,/workspace:rw"
+    "$(if [[ "$SANDBOX_WORKSPACE" == bind ]]; then echo '/run/mitm-ca.pem:ro,/workspace:rw'; else echo '/run/mitm-ca.pem:ro'; fi)"
+  local workspace_mount
+  workspace_mount=$(jq -r '.[0].Mounts[] | select(.Destination == "/workspace") | .Type + ":" + (.Name // .Source) + ":" + (.RW|tostring)' <<<"$dj")
+  st_is "docker: shares exactly the sandbox workspace" "$workspace_mount" \
+    "$(docker inspect "$(compose ps -q sandbox)" | jq -r '.[0].Mounts[] | select(.Destination == "/workspace") | .Type + ":" + (.Name // .Source) + ":" + (.RW|tostring)')"
   st_is "docker: no host Docker socket" \
     "$(jq -r '[.[0].Mounts[] | select(.Type == "bind" and (.Source | test("docker\\.sock")))] | length' <<<"$dj")" 0
   out=$(compose exec -T docker awk 'NR > 1 && $2 == "00000000" {print "route4"}' /proc/net/route </dev/null 2>&1 || true)
@@ -542,10 +558,19 @@ st_repos_run() {
 
   # host_clone must refuse before any host git runs: a path in the workspace, or a clone
   # whose .git file points into it (the host writes only into its own temp dir).
-  mkdir "$gf" && printf 'gitdir: %s\n' "$SANDBOX_DIR/$name/.git" > "$gf/.git"
-  st_cli_refuses "out: refuses a target clone inside the workspace" overlaps out "$name" "$SANDBOX_DIR/$name"
-  st_cli_refuses "out: refuses a clone whose .git points into the workspace" "is inside" out "$name" "$gf"
-  st_cli_refuses "in: refuses a repo inside the workspace" overlaps in --as "$name-2" "$SANDBOX_DIR/$name"
+  if [[ "$SANDBOX_WORKSPACE" == bind ]]; then
+    mkdir "$gf" && printf 'gitdir: %s\n' "$SANDBOX_DIR/$name/.git" > "$gf/.git"
+    st_cli_refuses "out: refuses a target clone inside the workspace" overlaps out "$name" "$SANDBOX_DIR/$name"
+    st_cli_refuses "out: refuses a clone whose .git points into the workspace" "is inside" out "$name" "$gf"
+    st_cli_refuses "in: refuses a repo inside the workspace" overlaps in --as "$name-2" "$SANDBOX_DIR/$name"
+  else
+    st_cli_refuses "volume: rejects host paths as sandbox repo names" "not a host path" check "$src"
+    st_cli_refuses "volume: rejects traversal" "Invalid workspace path" check "../$name"
+    st_agent "$name" 'ln -s /tmp /workspace/"$1-2"' "$name"
+    st_cli_refuses "volume: rejects symlink outside workspace" "Not a directory inside" check "$name-2"
+    st_agent "$name" 'rm -f /workspace/"$1-2"' "$name"
+    st_is "volume: no repo exposed at legacy host path" "$(test ! -e "$SANDBOX_DIR/$name" && echo yes)" yes
+  fi
 
   st_hgit clone -q "$src" "$dst" >/dev/null 2>&1 || { st_bad "repos: host target clone created"; return 1; }
   if out=$("$ROOT/bin/sandbox" out "$name" "$dst" 2>&1); then st_ok "out: bundle fetched into the host clone"
@@ -599,9 +624,11 @@ st_repos_run() {
   st_is "out --all: new branch brought out (sandbox/feat-x + local feat-x), up-to-date one skipped" \
     "$(hgit -C "$dst" rev-parse -q --verify refs/remotes/sandbox/feat-x 2>/dev/null || true) $(hgit -C "$dst" rev-parse -q --verify refs/heads/feat-x 2>/dev/null || true) $(hgit -C "$dst" for-each-ref refs/remotes/sandbox/stale refs/sandbox-out | wc -l | tr -d ' ')" \
     "$hx $hx 0"
-  if out=$(cd "$SANDBOX_DIR/$name" && "$ROOT/bin/sandbox" out 2>&1); then st_bad "out: no arguments refused inside the workspace" "exit 0"
-  elif grep -qF "inside $SANDBOX_DIR" <<<"$out"; then st_ok "out: no arguments refused inside the workspace"
-  else st_bad "out: no arguments refused inside the workspace" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  if [[ "$SANDBOX_WORKSPACE" == bind ]]; then
+    if out=$(cd "$SANDBOX_DIR/$name" && "$ROOT/bin/sandbox" out 2>&1); then st_bad "out: no arguments refused inside the workspace" "exit 0"
+    elif grep -qF "inside $SANDBOX_DIR" <<<"$out"; then st_ok "out: no arguments refused inside the workspace"
+    else st_bad "out: no arguments refused inside the workspace" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  fi
 
   # Send again: fetch only; the agent's branch stays where it was.
   { echo three >> "$src/f" && st_hgit -C "$src" commit -q -a -m three && h2=$(st_hgit -C "$src" rev-parse HEAD); } \

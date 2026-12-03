@@ -6,11 +6,12 @@
   wrapper resolves it and refuses `/`, `~` or any ancestor of it, this checkout, and paths
   overlapping `~/.ssh`, `.aws`, `.config`, `.gnupg`, `.claude`, `.codex`, `.docker`, `.kube`,
   `Library`.
-- nvim, tmux, lazygit and yazi config are mounted read-only and copied into the container's
-  home on start (`sync-dotfiles` re-copies). Plugin data lives in the `nvim-data` volume.
+- nvim, tmux, tmux-which-key, lazygit and yazi config are mounted read-only and copied into
+  the container's home on start (`sync-dotfiles` re-copies). Plugin data lives in the `nvim-data` volume.
   yazi gets only `yazi.toml keymap.toml theme.toml init.lua package.toml plugins/ flavors/`
   (not `vfs.toml`: it names remote hosts and SSH keys); lazygit gets only `config.yml` (not
-  `state.yml`: it lists your host repo paths). Your delta/diff git settings are
+  `state.yml`: it lists your host repo paths); tmux-which-key gets only `config.yaml` (the
+  prefix-Space menu your tmux.conf links into the plugin). Your delta/diff git settings are
   baked into the image; `~/.gitconfig` itself is not copied. Office and video previews in
   yazi stay empty (libreoffice/ffmpeg aren't installed).
 - The sandbox container has no network route except the proxy; DNS for external names

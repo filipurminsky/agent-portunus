@@ -22,6 +22,8 @@ MANAGED_SETTINGS="/Library/Application Support/ClaudeCode/managed-settings.json"
 YAZI_ENTRIES="yazi.toml keymap.toml theme.toml init.lua package.toml plugins flavors"
 # lazygit: config only, never state.yml (recent host repo paths).
 LAZYGIT_ENTRIES="config.yml"
+# tmux-which-key: the menu config tmux.conf links into the plugin dir (prefix-Space).
+WHICH_KEY_ENTRIES="config.yaml"
 LOCK=policy/.strict.lock        # mkdir lock for every write to policy/ (strict.policy, mode)
 BUNDLE_DIR="$ROOT/bundles"      # host-owned; `export` writes git bundles here
 
@@ -202,6 +204,10 @@ compose() {
   for e in $LAZYGIT_ENTRIES; do
     [[ -e "$HOME/.config/lazygit/$e" ]] || continue
     vols="$vols"$'\n'"      - \"$HOME/.config/lazygit/$e:/host-config/lazygit/$e:ro\""
+  done
+  for e in $WHICH_KEY_ENTRIES; do
+    [[ -e "$HOME/.config/tmux-which-key/$e" ]] || continue
+    vols="$vols"$'\n'"      - \"$HOME/.config/tmux-which-key/$e:/host-config/tmux-which-key/$e:ro\""
   done
   if [[ -n "$vols" ]]; then
     printf 'services:\n  sandbox:\n    volumes:%s\n' "$vols" > .managed.override.yml
@@ -1760,6 +1766,7 @@ vm_mounts() {
     "$HOME/.config/nvim" "$HOME/.config/tmux" "$HOME/.config/lazygit"
   # The whole yazi dir (VM mounts are directories); containers still get only YAZI_ENTRIES.
   [[ ! -d "$HOME/.config/yazi" ]] || printf '%s\tro\n' "$HOME/.config/yazi"
+  [[ ! -d "$HOME/.config/tmux-which-key" ]] || printf '%s\tro\n' "$HOME/.config/tmux-which-key"
   [[ ! -f "$MANAGED_SETTINGS" ]] || printf '%s\tro\n' "${MANAGED_SETTINGS%/*}"
 }
 

@@ -12,7 +12,7 @@ him.*
 flowchart LR
   subgraph host["Mac host"]
     ws["~/sandbox"]
-    dot["~/.config/{nvim,tmux,lazygit,yazi}"]
+    dot["~/.config/{nvim,tmux,tmux-which-key,lazygit,yazi}"]
     pol["policy/ and state/"]
     log[("logs/http-audit.jsonl")]
   end

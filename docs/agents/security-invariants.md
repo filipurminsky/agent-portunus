@@ -6,7 +6,7 @@ explicitly asked for it.
 
 1. **Mounts:** never mount `~`, `~/.ssh`, `~/.aws`, `~/.config` as a whole, host `~/.claude`
    or `~/.codex`, or the Docker socket. Dotfiles are mounted read-only, as
-   specific config dirs (or allowlisted entries, like yazi's and lazygit's: never `vfs.toml` or
+   specific config dirs (or allowlisted entries, like yazi's, lazygit's and tmux-which-key's: never `vfs.toml` or
    lazygit's `state.yml`); nothing that names remote systems, host paths or holds credentials
    (`~/.gitconfig`, `vfs.toml`, `state.yml`). Filter at the bind mount, not in `sync-dotfiles`:
    the mount itself is readable by the agent. Only the CA *public*

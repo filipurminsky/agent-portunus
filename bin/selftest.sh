@@ -140,7 +140,8 @@ for f in sorted(glob.glob("/addon/*.py")):
   st_is "sandbox: writable bind mounts" "$got" /workspace
   got=$(jq -r '[.[0].Mounts[] | select(.Type == "bind" and (.RW | not)) | .Destination
                | select((IN("/run/mitm-ca.pem", "/host-config/nvim", "/host-config/tmux",
-                            "/host-config/lazygit/config.yml", "/etc/claude-code/managed-settings.json")
+                            "/host-config/lazygit/config.yml", "/host-config/tmux-which-key/config.yaml",
+                            "/etc/claude-code/managed-settings.json")
                          or test("^/host-config/yazi/(yazi\\.toml|keymap\\.toml|theme\\.toml|init\\.lua|package\\.toml|plugins|flavors)$"))
                         | not)] | join(",")' <<<"$sj")
   st_is "sandbox: no unexpected read-only bind mounts" "$got" ""

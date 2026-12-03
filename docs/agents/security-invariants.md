@@ -18,7 +18,9 @@ explicitly asked for it.
    the checked IP (DNS rebinding). (mitmproxy's `block_global` option is about which
    *clients* may connect, not destinations; it is unrelated to this check.)
 4. **Fail closed:** `policy/mode` must say exactly `log` (one trailing newline allowed; no
-   case folding or whitespace stripping) for log mode; missing, empty,
+   case folding or whitespace stripping) for log mode, and `policy/mode-until` must hold a
+   future epoch second (at most 7 days ahead) or exactly `never`, checked against the clock
+   on every request (`policy._expire`), so log mode ends without any write; missing, empty,
    unreadable, invalid UTF-8 or unknown means `strict`, and a failed read is never cached.
    The host reads the mode with the same parser (`policy.py --mode`). A policy file with
    errors keeps the last good policy, and if none exists strict denies everything. Every
@@ -31,7 +33,17 @@ explicitly asked for it.
 5. **No domain fronting:** the verdict is computed on the Host header / `:authority`, which
    must equal the client SNI and the hostname the upstream connection was opened for
    (`_TARGET`). Don't match on `request.host`: after IP pinning it is an IP.
-6. **Strict mode:** https on port 443 only, no IP literals, raw TCP killed, deny by default.
+6. **Log mode is size-limited:** what strict mode would refuse is forwarded only within
+   `uploads.UploadLimit` (per request / connection, and per rolling hour across all
+   destinations; client->server bytes: HTTP body + URL + headers, WebSocket messages, raw
+   TCP). Refused traffic doesn't count; strict-allowed traffic never counts. An invalid
+   setting means the default, never "no limit". `http://sandbox-mode.invalid/` is answered by
+   the proxy itself, before any policy check or upstream connection: `GET /` the mode, and
+   `POST /strict` ends log mode. **The sandbox can only tighten the mode**: nothing there may
+   start or extend log mode. The proxy keeps `/policy` read-only and writes the "ended"
+   marker only to `/state/mode-ended` (a copy of mode-until; `policy._ended` may only turn
+   log into strict). If the write fails it holds in memory until mode-until is rewritten.
+   **Strict mode:** https on port 443 only, no IP literals, raw TCP killed, deny by default.
    Tightening applies to open connections too: WebSocket messages are re-evaluated and
    dropped, raw TCP data is dropped once the mode is strict. Don't enable hosts that fetch an
    origin chosen by the request (module mirrors like `proxy.golang.org`, `pkg.go.dev`).
@@ -52,6 +64,28 @@ explicitly asked for it.
    one checked out in a worktree, never a checkout). `git-push` pushes from the host clone,
    asks first, never forces. A CLONE found from the current directory is located by walking
    up to `.git` by hand and still goes through `host_clone`. Shell completion never runs git.
+   No host git against any repository directory the agent can write: no shared or "exchange"
+   bare repo, no `git fetch ~/sandbox/...` (receive-pack runs its hooks, `-c` doesn't reach
+   the other side; see security.md "Why bundles"). Branch names are agent-chosen: rev
+   arguments and printed commands use full refnames (`refs/remotes/origin/B`, never
+   `origin/B`: a local branch of that name wins), and `local_risk` keeps a branch out of
+   `refs/heads/` if it would shadow a remote, `sandbox/`, a tag, `HEAD` or a commit id, or
+   differs from another branch only in case (one file on macOS). `out` never moves or creates
+   the default branch, imports only the branches asked for, and caps the bundle
+   (`SANDBOX_BUNDLE_MAX_MB`). Text from the container (git and hook output, ref names, paths)
+   reaches the terminal only through `sanitize`. Transfers are incremental, never by running
+   git against the other side's repository: `out` sends the container only commit ids of the
+   clone's remote-tracking refs and verifies the bundle in the clone; `in` uses what the
+   sandbox repo reports (validated ids, refnames) only to leave things out. A ref whose
+   commit is a prerequisite or reachable from one is silently dropped by `git bundle`, so
+   such refs never go in the bundle (`out`: set from the listing, the commit already in the
+   clone; `in`: those prerequisites are left out). `export` stays self-contained.
+   `git-push` refuses agent branch names that are case twins of a remote branch or tags,
+   and commits that contain a pinned credential (`pins.find_pinned`, no override) or a
+   gitleaks finding (`--allow-leaks`). gitleaks runs from an empty directory with
+   `--ignore-gitleaks-allow`: the scanned content must not be able to configure its scanner.
+   `out` refuses, and `up` warns, if host git imports a bundle that fsck must refuse
+   (`git_fsck_ok`, cached per git binary and version).
 9. **Credential pinning:** requests to Anthropic/OpenAI hosts (`pins.PINNED_DOMAINS`) may
    carry only credentials whose SHA-256 is pinned (strict: 403, log: `would-deny`), so the
    agent can't use someone else's account to carry data out. Pins are learned only (a) while

@@ -7,6 +7,8 @@ policy/.strict.*
 bundles/
 state/
 policy/pin-window
+policy/mode-until
+policy/.mode-until.tmp
 policy/.pin-window.tmp
 __pycache__/
 *.pyc

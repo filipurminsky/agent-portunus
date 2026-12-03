@@ -96,6 +96,7 @@ cd ~/git/repo
 sandbox out --lazygit        # sandbox/feature + local branch feature, then opens lazygit
 sandbox out --all            # every sandbox branch with new commits (several branches)
 sandbox git-push feature     # or push from lazygit; shows the commits, asks, pushes
+sandbox out-pipeline         # out, then git-push in one go (still shows the commits, asks)
 ```
 
 The full loop (review feedback, after the merge, shell completion) is in
@@ -112,7 +113,10 @@ finished. Your workspace and logins persist across restarts.
   `log` mode permits requests to any public destination.
 - Run host Git and IDEs that automatically execute Git or project tasks only in
   your host-owned clone. The agent controls the files and Git configuration inside
-  `~/sandbox`.
+  `~/sandbox`. That includes shell prompts that show Git status (oh-my-zsh, starship,
+  ...): there, `cd ~/sandbox/repo` alone runs Git in the agent's repo. Add
+  `eval "$(sandbox shell-init)"` to `~/.zshrc` so Git refuses to run there (see
+  [workflows](docs/workflows.md)).
 
 ## Guides
 

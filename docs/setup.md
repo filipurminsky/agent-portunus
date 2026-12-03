@@ -76,7 +76,7 @@ agent once, then close the window. See [credential pinning](security.md#credenti
 
 ```sh
 sandbox selftest            # a few seconds, doesn't change the mode
-sandbox selftest --modes    # also log mode + corrupt mode file; switches modes briefly
+sandbox selftest --modes    # also log mode, ended log mode, corrupt mode file; switches modes briefly
 ```
 
 `selftest` checks the running stack end to end: containers built from the current code,

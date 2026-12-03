@@ -10,6 +10,7 @@ cd "$ROOT"
 # Same image and digest as proxy/Dockerfile (CA generation, mitmweb, policy checks).
 MITM_IMAGE=mitmproxy/mitmproxy:12.3.1@sha256:2711066c855659b5af8b1dbb84494ed3eff69b42ece439c60b4fe09a2db829d4
 export SANDBOX_DIR="${SANDBOX_DIR:-$HOME/sandbox}"
+SANDBOX_DIR_GIVEN="$SANDBOX_DIR"   # before validate_sandbox_dir resolves symlinks (shell-init)
 USER_UID="$(id -u)"; USER_GID="$(id -g)"; export USER_UID USER_GID
 # --includes: the identity often lives in an included file (include.path ~/.gitconfig.local).
 export GIT_NAME="${GIT_NAME:-$(git config --global --includes user.name 2>/dev/null || echo 'Sandbox Agent')}"
@@ -50,12 +51,14 @@ SYSBOX_SHA256_ARM64=04ca894ae0b53f0fa54eaacc173ce40363c9a95ea5450f773716a84ef650
 die() { echo "$*" >&2; exit 1; }
 
 # Temp files / lock removed on every exit path. Newline-separated (paths may contain spaces).
-CLEANUP="" HAVE_LOCK="" RESTORE_MODE=""
+CLEANUP="" HAVE_LOCK="" RESTORE_MODE="" RESTORE_UNTIL=""
 add_cleanup() { CLEANUP="$CLEANUP"$'\n'"$1"; }
 cleanup() {
   local f IFS=$'\n'; set -f
   for f in $CLEANUP; do [[ -n "$f" ]] && rm -rf "$f"; done
   if [[ -n "$RESTORE_MODE" ]]; then   # `selftest --modes` interrupted: put the mode back
+    [[ -z "$RESTORE_UNTIL" ]] || { printf '%s\n' "$RESTORE_UNTIL" > policy/.mode-until.tmp \
+                                     && mv -f policy/.mode-until.tmp policy/mode-until; }
     printf '%s\n' "$RESTORE_MODE" > policy/.mode.tmp && mv -f policy/.mode.tmp policy/mode \
       && echo "egress mode restored: $RESTORE_MODE" >&2
   fi
@@ -245,7 +248,8 @@ host_python() {
 # The proxy's own parser (policy.py --mode) decides; prints "log" or "strict [(reason)]".
 current_mode() {
   local out
-  out=$(host_python "$ROOT/proxy/policy.py" --mode "$ROOT/policy/mode" 2>/dev/null) \
+  # state/mode-ended: the sandbox ended log mode early (POST http://sandbox-mode.invalid/strict).
+  out=$(host_python "$ROOT/proxy/policy.py" --mode "$ROOT/policy/mode" "$ROOT/state/mode-ended" 2>/dev/null) \
     || out=$(policy_py --mode /policy/mode 2>/dev/null) || out=""
   out="${out%%$'\n'*}"
   case "$out" in
@@ -274,6 +278,42 @@ lock_policy() {
 }
 unlock_policy() { rm -rf "$LOCK"; HAVE_LOCK=""; }
 
+# `eval "$(sandbox shell-init [zsh|bash])"` in the shell's rc file: whenever the shell's
+# directory is in SANDBOX_DIR, GIT_DIR points nowhere, so git, and every prompt, plugin or
+# tool started from that shell, fails with "not a git repository" instead of running the
+# agent's config and hooks. Hiding .git can't do this: the agent can make one anywhere.
+# zsh: on every directory change (chpwd); bash: before each prompt, and after cd/pushd/popd.
+shell_init() {
+  local sh="${1:-${SHELL##*/}}" pat="" d q
+  for d in "$SANDBOX_DIR_GIVEN" "$SANDBOX_DIR"; do
+    d=${d%/}
+    q="'${d//\'/\'\\\'\'}'"
+    case "|$pat|" in *"|$q|"*) continue ;; esac
+    pat="${pat:+$pat|}$q|$q/*"
+  done
+  cat <<EOF
+# sandbox shell-init: git refuses to run under the sandbox workspace ($SANDBOX_DIR).
+export SANDBOX_GIT_GUARD=1
+_sandbox_git_guard() {
+  case \$PWD in
+    $pat) export GIT_DIR=/nonexistent/sandbox-guard ;;
+    *) if [ "\${GIT_DIR-}" = /nonexistent/sandbox-guard ]; then unset GIT_DIR; fi ;;
+  esac
+}
+EOF
+  case "$sh" in
+    zsh) echo 'autoload -Uz add-zsh-hook; add-zsh-hook chpwd _sandbox_git_guard; _sandbox_git_guard' ;;
+    bash) cat <<'EOF'
+cd() { builtin cd "$@" && _sandbox_git_guard; }
+pushd() { builtin pushd "$@" && _sandbox_git_guard; }
+popd() { builtin popd "$@" && _sandbox_git_guard; }
+PROMPT_COMMAND="_sandbox_git_guard${PROMPT_COMMAND:+; $PROMPT_COMMAND}"; _sandbox_git_guard
+EOF
+      ;;
+    *) die "shell-init: zsh or bash (got '$sh')." ;;
+  esac
+}
+
 # Atomic (tmp + mv in policy/: the proxy watches by inode/mtime/size). Caller holds the lock.
 write_mode() {
   add_cleanup policy/.mode.tmp
@@ -281,15 +321,58 @@ write_mode() {
   mv -f policy/.mode.tmp policy/mode
 }
 
+# When log mode ends: policy/mode-until, an epoch second or "never" (proxy/policy.py
+# _expire: missing, malformed, past or over 7 days ahead = strict). Same rules as write_mode.
+write_until() {
+  add_cleanup policy/.mode-until.tmp
+  printf '%s\n' "$1" > policy/.mode-until.tmp
+  mv -f policy/.mode-until.tmp policy/mode-until
+}
+
+# DURATION (30m, 2h, 1d; at most 7d) -> seconds; "forever" -> never.
+log_duration() {
+  local n
+  case "$1" in
+    forever) echo never; return 0 ;;
+    [1-9]*m|[1-9]*h|[1-9]*d) n=${1%?}; [[ "$n" =~ ^[0-9]{1,6}$ ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  case "$1" in *m) n=$((n * 60)) ;; *h) n=$((n * 3600)) ;; *d) n=$((n * 86400)) ;; esac
+  [[ $n -le 604800 ]] || return 1
+  echo "$n"
+}
+
 set_mode() {
-  local new="$1" prev
+  local new="$1" for="${2:-${SANDBOX_LOG_MODE_FOR:-1h}}" prev secs vm
   lock_policy
   prev=$(current_mode)
   if [[ "$new" == strict ]] && ! policy_check_all; then
     die "Policy has errors; staying in '$prev' mode."
   fi
+  # A new mode drops the sandbox's "ended log mode" marker (it only matches the old end
+  # anyway). If it can't be removed, a new log mode wouldn't take effect: say so.
+  rm -f state/mode-ended 2>/dev/null || true
+  [[ ! -e state/mode-ended ]] || die "Can't remove state/mode-ended (log mode ended from the sandbox); staying in '$prev' mode."
+  if [[ "$new" == log ]]; then
+    secs=$(log_duration "$for") || die "Bad duration '$for': 30m, 2h, 1d (at most 7d), or forever."
+    # The end first, so the proxy never sees log mode without one.
+    if [[ "$secs" == never ]]; then write_until never; else write_until "$(( $(date +%s) + secs ))"; fi
+    # The proxy compares with its own clock (the Colima VM's): warn if it is far off.
+    vm=$(compose exec -T proxy date +%s </dev/null 2>/dev/null || true)
+    if [[ "$vm" =~ ^[0-9]+$ ]] && (( vm - $(date +%s) > 120 || $(date +%s) - vm > 120 )); then
+      echo "Warning: the proxy's clock is $(( vm - $(date +%s) )) s off this Mac's, so log mode ends that much early or late (sandbox vm stop/start fixes the VM clock)." >&2
+    fi
+  fi
   write_mode "$new"
-  echo "egress mode: $new (applies to every new request immediately; no restart needed)"
+  if [[ "$new" == log ]]; then
+    if [[ "$secs" == never ]]; then
+      echo "egress mode: log, no end (applies to every new request immediately; back with: sandbox mode strict)"
+    else
+      echo "egress mode: $(current_mode) (applies to every new request immediately; then strict by itself)"
+    fi
+  else
+    echo "egress mode: $new (applies to every new request immediately; no restart needed)"
+  fi
   if [[ "$new" == strict && "${prev%% *}" != strict ]]; then
     echo "Open WebSocket/TCP connections that strict mode doesn't allow are being cut by the proxy."
   fi
@@ -588,35 +671,163 @@ hgit() {
       -c transfer.fsckObjects=true -c fetch.fsckObjects=true "$@"
 }
 
-# Bundle REFS (default: the checked-out branch) of a sandbox repo. `git bundle create` runs in
-# the container as the agent and streams to a host-owned file outside SANDBOX_DIR; host git
-# only ever reads that file. Sets BUNDLE.
-export_bundle() {
-  local rel wd head name tmp vt out
-  rel=$(sandbox_rel "${1:?usage: sandbox export REPO [REF...]}") || exit 1; shift
-  running || die "The sandbox isn't running (sandbox up)."
-  wd="/workspace/$rel"; [[ "$rel" != . ]] || wd=/workspace
-  if [[ $# -eq 0 ]]; then
-    head=$(compose exec -T -u agent -w "$wd" sandbox git symbolic-ref -q HEAD </dev/null) \
-      || die "No branch checked out in $rel; name the refs to export."
-    [[ "$head" =~ ^refs/heads/[A-Za-z0-9._/-]+$ ]] || die "Unexpected branch name; name the refs to export."
-    set -- "$head"
-  fi
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# The branch checked out in the sandbox repo at container path WD (REL for messages), as a
+# full refname. Its stderr is dropped: git's messages there can carry agent-written text.
+sandbox_head() {
+  local head
+  head=$(compose exec -T -u agent -w "$1" sandbox git symbolic-ref -q HEAD </dev/null 2>/dev/null) \
+    || die "No branch checked out in $2; name the refs to export."
+  [[ "$head" =~ ^refs/heads/[A-Za-z0-9._/-]+$ ]] || die "Unexpected branch name; name the refs to export."
+  printf '%s\n' "$head"
+}
+
+# Stream `git bundle create` of the sandbox repo at container path WD, run there as the agent,
+# into a new host-owned file under bundles/ (outside SANDBOX_DIR); host git only ever reads
+# that file. ARGS are the refs. Stdin: commit ids the host already has; those the container
+# has too become prerequisites (none: a self-contained bundle). The stream is agent-controlled:
+# capped at SANDBOX_BUNDLE_MAX_MB (else it could fill the disk), its stderr shown only
+# sanitized. Sets BUNDLE_TMP.
+bundle_stream() {
+  local wd="$1" max err size rc=0
+  shift
+  max=${SANDBOX_BUNDLE_MAX_MB:-2048}
+  [[ "$max" =~ ^[1-9][0-9]{0,6}$ ]] || die "SANDBOX_BUNDLE_MAX_MB must be a whole number of MiB (got '$max')."
   mkdir -p "$BUNDLE_DIR"; chmod 700 "$BUNDLE_DIR"
-  tmp=$(mktemp "$BUNDLE_DIR/.tmp.XXXXXX"); add_cleanup "$tmp"
-  compose exec -T -u agent -w "$wd" sandbox git bundle create -q - "$@" </dev/null > "$tmp" \
-    || die "git bundle create failed in the sandbox."
-  vt=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-verify.XXXXXX"); add_cleanup "$vt"
-  hgit init -q --bare "$vt"
-  out=$(hgit --git-dir="$vt" bundle verify -q "$tmp" 2>&1) \
-    || die "Not a valid self-contained git bundle: $(printf '%s' "$out" | sanitize)"
+  BUNDLE_TMP=$(mktemp "$BUNDLE_DIR/.tmp.XXXXXX"); add_cleanup "$BUNDLE_TMP"
+  err=$(mktemp "${TMPDIR:-/tmp}/sandbox-err.XXXXXX"); add_cleanup "$err"
+  # Size first: once head stops reading, the writer gets SIGPIPE and pipefail fails the pipe.
+  compose exec -T -u agent -w "$wd" sandbox sh -c '
+    git cat-file --batch-check="%(objecttype) %(objectname)" | sed -n "s/^commit /^/p" \
+      | git bundle create -q - --stdin "$@"' _ "$@" 2>"$err" \
+    | head -c "$((max * 1048576 + 1))" > "$BUNDLE_TMP" || rc=$?
+  sanitize < "$err" >&2
+  size=$(wc -c < "$BUNDLE_TMP" | tr -d ' ')
+  [[ "$size" -le $((max * 1048576)) ]] \
+    || die "The bundle is over $max MiB (SANDBOX_BUNDLE_MAX_MB); refused, nothing imported."
+  [[ $rc -eq 0 ]] || die "git bundle create failed in the sandbox."
+}
+
+# Move BUNDLE_TMP to bundles/<repo>-<time>.bundle (REL: the sandbox repo). Sets BUNDLE.
+bundle_save() {
+  local rel="$1" name
   [[ "$rel" != . ]] || rel="${SANDBOX_DIR##*/}"
   name=$(printf '%s' "${rel##*/}" | tr -c 'A-Za-z0-9._-' '_')
   BUNDLE="$BUNDLE_DIR/$name-$(date +%Y%m%d-%H%M%S).bundle"
   [[ ! -e "$BUNDLE" ]] || BUNDLE="${BUNDLE%.bundle}-$$.bundle"
-  mv "$tmp" "$BUNDLE"
+  mv "$BUNDLE_TMP" "$BUNDLE"
   echo "Bundle: $BUNDLE"
   hgit bundle list-heads "$BUNDLE" | sanitize | sed 's/^/  /'
+}
+
+# `sandbox export`: a self-contained bundle of REFS (default: the checked-out branch),
+# verified against an empty repository. Sets BUNDLE.
+export_bundle() {
+  local rel wd head vt out
+  rel=$(sandbox_rel "${1:?usage: sandbox export REPO [REF...]}") || exit 1; shift
+  running || die "The sandbox isn't running (sandbox up)."
+  wd="/workspace/$rel"; [[ "$rel" != . ]] || wd=/workspace
+  if [[ $# -eq 0 ]]; then head=$(sandbox_head "$wd" "$rel"); set -- "$head"; fi
+  bundle_stream "$wd" "$@" </dev/null
+  vt=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-verify.XXXXXX"); add_cleanup "$vt"
+  hgit init -q --bare "$vt"
+  out=$(hgit --git-dir="$vt" bundle verify -q "$BUNDLE_TMP" 2>&1) \
+    || die "Not a valid self-contained git bundle: $(printf '%s' "$out" | sanitize)"
+  bundle_save "$rel"
+}
+
+# The bundle boundary rests on host git refusing malformed objects when it fetches from a
+# bundle (transfer.fsckObjects, see hgit): an old or unusual git may not check bundle fetches.
+# Proven once per git binary and version: a bundle whose .gitmodules fsck must refuse
+# (gitmodulesName) has to fail to fetch. Returns 1 if it was imported, 2 if the test itself
+# could not be set up.
+git_fsck_ok() {
+  local key cache="$BUNDLE_DIR/.git-fsck-ok" d
+  key="$(command -v git) $(git --version 2>/dev/null)"
+  [[ "$(cat "$cache" 2>/dev/null)" != "$key" ]] || return 0
+  d=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-fsck.XXXXXX"); add_cleanup "$d"
+  { hgit init -q "$d/a" && hgit -C "$d/a" symbolic-ref HEAD refs/heads/t \
+      && printf '[submodule "../../x"]\n\tpath = x\n\turl = https://example.invalid/x\n' > "$d/a/.gitmodules" \
+      && hgit -C "$d/a" add .gitmodules \
+      && hgit -C "$d/a" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m t \
+      && hgit -C "$d/a" bundle create -q "$d/b.bundle" refs/heads/t && hgit init -q --bare "$d/c"; } \
+    >/dev/null 2>&1 || return 2
+  if hgit -C "$d/c" fetch -q "$d/b.bundle" '+refs/heads/*:refs/x/*' >/dev/null 2>&1; then return 1; fi
+  mkdir -p "$BUNDLE_DIR"; chmod 700 "$BUNDLE_DIR"
+  printf '%s\n' "$key" > "$cache"
+}
+
+# Dies (out) or warns (up) when git_fsck_ok fails.
+require_git_fsck() {
+  local rc=0 msg
+  git_fsck_ok || rc=$?
+  case $rc in
+    0) return 0 ;;
+    1) msg="Your git ($(git --version 2>/dev/null)) fetched a bundle with a malformed .gitmodules that fsck must refuse: with it, sandbox out could import objects meant to attack a later checkout. Update git (Homebrew: brew install git)." ;;
+    *) msg="Could not check that your git refuses malformed objects in bundles (git broken, or no temp dir?)." ;;
+  esac
+  [[ "${1:-}" == warn ]] || die "$msg"
+  echo "Warning: $msg" >&2
+}
+
+# `sandbox out`, transfer: bring branches REFS (full refnames; none: the checked-out branch;
+# --branches: all) of sandbox repo REL out for host clone C, sending only what C lacks.
+# The container lists the branches ("OID TYPE REFNAME": agent-controlled, validated here).
+# A branch whose commit C already has, reachable from its remote-tracking refs, needs no
+# objects (KNOWN: "OID BRANCH"). The rest come in one bundle whose prerequisites are the
+# commits of C's remote-tracking refs, verified in C. The split is needed, not an
+# optimisation: git bundle silently drops a ref whose commit is a prerequisite or reachable
+# from one, and that is exactly a commit C already has. Sets BUNDLE (empty: no bundle),
+# KNOWN, and OUT_BRANCHES (the branches found, newline-separated).
+out_transfer() {
+  local c="$1" rel="$2" wd list oid type ref b all="" wanted="" new="" odd=0 basis out
+  shift 2
+  running || die "The sandbox isn't running (sandbox up)."
+  wd="/workspace/$rel"; [[ "$rel" != . ]] || wd=/workspace
+  if [[ $# -eq 0 ]]; then ref=$(sandbox_head "$wd" "$rel"); set -- "$ref"; fi
+  if [[ "$1" == --branches ]]; then all=1; set -- refs/heads; else wanted=$(printf '%s\n' "$@"); fi
+  list=$(compose exec -T -u agent -w "$wd" sandbox git for-each-ref \
+           --format='%(objectname) %(objecttype) %(refname)' "$@" </dev/null 2>/dev/null) \
+    || die "Could not list the branches of /workspace/$rel."
+  KNOWN="" OUT_BRANCHES="" BUNDLE=""
+  while IFS=' ' read -r oid type ref; do
+    [[ -n "$oid" ]] || continue
+    # for-each-ref matches by prefix: refs/heads/x also lists refs/heads/x/y.
+    [[ -n "$all" ]] || grep -qxF -- "$ref" <<<"$wanted" || continue
+    if [[ ! "$oid" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ || "$type" != commit \
+          || ! "$ref" =~ ^refs/heads/[A-Za-z0-9._/-]+$ ]] || ! hgit check-ref-format "$ref"; then
+      odd=$((odd + 1)); continue
+    fi
+    b=${ref#refs/heads/}
+    OUT_BRANCHES="$OUT_BRANCHES$b"$'\n'
+    if hgit -C "$c" cat-file -e "$oid^{commit}" 2>/dev/null \
+       && [[ -n "$(hgit -C "$c" for-each-ref --count=1 --contains "$oid" refs/remotes)" ]]; then
+      KNOWN="$KNOWN$oid $b"$'\n'
+    else new="$new$ref"$'\n'; fi
+  done <<<"$list"
+  [[ $odd -eq 0 ]] || echo "Skipped $odd branch(es) with unusual names, or not pointing at a commit."
+  if [[ -z "$all" ]]; then
+    for ref in "$@"; do
+      grep -qxF -- "${ref#refs/heads/}" <<<"$OUT_BRANCHES" \
+        || die "No branch $(printf '%s' "${ref#refs/heads/}" | sanitize) in /workspace/$rel."
+    done
+  fi
+  if [[ -z "$new" ]]; then
+    echo "Nothing to transfer: $c already has the commits."
+    return 0
+  fi
+  local IFS=$'\n'; set -f
+  # shellcheck disable=SC2086  # newline-separated full refnames, validated above
+  set -- $new
+  IFS=$' \t\n'; set +f
+  basis=$(mktemp "${TMPDIR:-/tmp}/sandbox-basis.XXXXXX"); add_cleanup "$basis"
+  hgit -C "$c" for-each-ref --format='%(objectname)' refs/remotes | sort -u > "$basis"
+  bundle_stream "$wd" "$@" < "$basis"
+  # In C itself: also checks that C has the prerequisites.
+  out=$(hgit -C "$c" bundle verify -q "$BUNDLE_TMP" 2>&1) \
+    || die "Not a valid git bundle for $c: $(printf '%s' "$out" | sanitize)"
+  bundle_save "$rel"
 }
 
 # A clone the user made on the host (outside SANDBOX_DIR and this checkout), as a canonical
@@ -676,12 +887,294 @@ record_repo() {
   [[ "$(recorded_repo "$1" || true)" == "$2" ]] || hgit -C "$1" config sandbox.repo "$2" || true
 }
 
+# The default branch of remote R in clone C: what refs/remotes/R/HEAD points to, else main.
+# Full refname, never --short: that output changes (remotes/origin/x) when another ref makes
+# the short name ambiguous.
+default_branch() {
+  local d
+  d=$(hgit -C "$1" symbolic-ref -q "refs/remotes/$2/HEAD" 2>/dev/null || true)
+  case "$d" in
+    "refs/remotes/$2/"?*) printf '%s\n' "${d#"refs/remotes/$2/"}" ;;
+    *) echo main ;;
+  esac
+}
+
+# True if B is the default branch of clone C (its remote's HEAD; main and master always),
+# compared without case: on macOS refs/heads/MAIN is the file of refs/heads/main.
+is_default_branch() {
+  local c="$1" b remote
+  b=$(lower "$2")
+  remote=$(hgit -C "$c" config --get "branch.$2.remote" 2>/dev/null || true)
+  case "$remote" in ""|.|sandbox) remote=origin ;; esac
+  case "$b" in main|master|"$(lower "$(default_branch "$c" "$remote")")") return 0 ;; esac
+  return 1
+}
+
+# Why the agent's branch B must not become a local branch of clone C (printed), or nothing.
+# Branch names are agent-chosen, and git resolves a short name to refs/heads/<x> before
+# refs/remotes/<x> (gitrevisions): a local branch origin/main would stand in for the remote's
+# main in `git log origin/main..`, `git rebase origin/main`. Names are compared without case:
+# on macOS's case-insensitive file system refs/heads/KEEP is the file of refs/heads/keep, so
+# writing it moves keep, checked out or not, packed or not. Such branches stay in
+# refs/remotes/sandbox/ only.
+local_risk() {
+  local c="$1" b="$2" l f names
+  name_risk "$b" && return 0
+  l=$(lower "$b"); f=${l%%/*}
+  if [[ "$f" == sandbox ]]; then echo "it would hide the sandbox/* branches"; return 0; fi
+  names=$( { hgit -C "$c" remote
+             hgit -C "$c" for-each-ref --format='%(refname:lstrip=2)' refs/remotes | sed 's|/.*||'
+           } | tr '[:upper:]' '[:lower:]')
+  if grep -qxF -- "$f" <<<"$names"; then echo "it would hide the remote branches $f/*"; return 0; fi
+  names=$(hgit -C "$c" for-each-ref --format='%(refname:lstrip=2)' refs/tags | tr '[:upper:]' '[:lower:]')
+  if grep -qxF -- "$l" <<<"$names"; then echo "a tag has that name"; return 0; fi
+  if name_clash "$b" "$(hgit -C "$c" for-each-ref --format='%(refname:lstrip=2)' refs/heads)"; then
+    echo "it clashes with another local branch (same name in other case, or a path prefix)"; return 0
+  fi
+}
+
+# Why branch name B is unsafe anywhere (printed, true), else false: an unusual name, named
+# like HEAD, a ref path or a commit id.
+name_risk() {
+  local b="$1" l
+  [[ "$b" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ && "$b" != */[.-]* ]] || { echo "unusual name"; return 0; }
+  l=$(lower "$b")
+  case "$l" in head|*_head) echo "named like HEAD"; return 0 ;; esac
+  case "${l%%/*}" in refs|heads|tags|remotes) echo "it starts like a ref path (${l%%/*}/)"; return 0 ;; esac
+  if [[ "$b" =~ ^[0-9a-fA-F]{7,64}$ ]]; then echo "it looks like a commit id"; return 0; fi
+  return 1
+}
+
+# True if branch B clashes with one of NAMES (newline-separated) other than itself: the same
+# name in other case (one file on macOS's case-insensitive file system), or one path inside
+# the other (x and x/y can't both exist).
+name_clash() {
+  B="$1" awk 'BEGIN { b = ENVIRON["B"]; l = tolower(b) }
+    { m = tolower($0) }
+    $0 != "" && $0 != b && (m == l || index(m "/", l "/") == 1 || index(l "/", m "/") == 1) { f = 1; exit }
+    END { exit !f }' <<<"$2"
+}
+
+# Why branch B must not be pushed to REMOTE of clone C (printed), or nothing. The agent picks
+# the name: on the remote, a case twin of an existing branch breaks fetches for everyone on
+# macOS or Windows (refs/remotes/origin/Main and .../main are one file there), and a tag of the
+# same name makes `git checkout B` ambiguous.
+push_risk() {
+  local c="$1" r="$2" b="$3" names
+  name_risk "$b" && return 0
+  names=$(hgit -C "$c" for-each-ref --format='%(refname:lstrip=3)' "refs/remotes/$r" | grep -vx HEAD || true)
+  if name_clash "$b" "$names"; then
+    echo "it clashes with a branch of $r (same name in other case, or a path prefix)"; return 0
+  fi
+  names=$(hgit -C "$c" for-each-ref --format='%(refname:lstrip=2)' refs/tags | tr '[:upper:]' '[:lower:]')
+  if grep -qxF -- "$(lower "$b")" <<<"$names"; then echo "a tag has that name"; return 0; fi
+}
+
+# Paths tools act on by themselves once the branch is checked out, built, opened or pushed:
+# CI config (runs with the repo's secrets on push), git settings carried in the tree, files a
+# shell, editor or coding agent picks up when you cd in or open the project, hook managers,
+# build and package-manager entry points. Called under nocasematch (macOS ignores case).
+# Sets RISKY_KIND (empty: not one of them).
+risky_kind() {
+  local p="/$1" n="${1##*/}"
+  RISKY_KIND=""
+  case "$p" in
+    */.github/*|*/.gitlab/*|*/.circleci/*|*/.buildkite/*|*/.gitea/*|*/.forgejo/*|*/.woodpecker/*)
+      RISKY_KIND="CI config" ;;
+    */.vscode/*|*/.idea/*|*/.devcontainer/*|*/.zed/*|*/.fleet/*) RISKY_KIND="editor config" ;;
+    */.claude/*|*/.codex/*|*/.cursor/*|*/.gemini/*) RISKY_KIND="agent config" ;;
+    */.husky/*|*/.githooks/*) RISKY_KIND="git hooks" ;;
+    */.cargo/*|*/.mvn/*|*/gradle/wrapper/*) RISKY_KIND="build config" ;;
+  esac
+  [[ -z "$RISKY_KIND" ]] || return 0
+  case "$n" in
+    .gitlab-ci.yml|jenkinsfile|azure-pipelines.yml|bitbucket-pipelines.yml|.travis.yml)
+      RISKY_KIND="CI config" ;;
+    .gitmodules|.gitattributes|.lfsconfig) RISKY_KIND="git config" ;;
+    .envrc|.tool-versions|mise.toml|.mise.toml|mise.local.toml) RISKY_KIND="runs on cd" ;;
+    claude.md|claude.local.md|agents.md|gemini.md|.mcp.json|.cursorrules) RISKY_KIND="agent instructions" ;;
+    .pre-commit-config.yaml|lefthook.yml|lefthook.yaml|.lefthook.yml|.lefthook.yaml|lefthook-local.yml)
+      RISKY_KIND="hook manager" ;;
+    package.json|.npmrc|.yarnrc|.yarnrc.yml|.pnpmfile.cjs|makefile|gnumakefile|*.mk|setup.py|setup.cfg|\
+    pyproject.toml|conftest.py|build.rs|build.gradle|build.gradle.kts|settings.gradle|settings.gradle.kts|\
+    gradlew|mvnw|dockerfile|dockerfile.*|*.dockerfile|containerfile|compose.yml|compose.yaml|\
+    docker-compose*.yml|docker-compose*.yaml)
+      RISKY_KIND="build/install" ;;
+  esac
+}
+
+# In clone C, list the files REF changes since its merge base with BASE (empty BASE or no
+# common history: every file of REF) that risky_kind flags, plus symlinks, submodules and new
+# executables. A pointer for the review, not a review. Paths are agent-chosen: shown sanitized.
+# Sets RISKY_N.
+risky_changes() {
+  local c="$1" base="$2" ref="$3" from tmp meta path om nm list="" n=0 nocase=""
+  RISKY_N=0
+  if [[ -z "$base" ]] || ! from=$(hgit -C "$c" merge-base "$base" "$ref" 2>/dev/null); then
+    [[ -z "$base" ]] || echo "  (no history in common with ${base#refs/remotes/}: every file of the branch is checked)"
+    from=$(hgit -C "$c" hash-object -t tree --stdin </dev/null)   # the empty tree
+  fi
+  tmp=$(mktemp "${TMPDIR:-/tmp}/sandbox-risky.XXXXXX"); add_cleanup "$tmp"
+  if ! hgit -C "$c" diff --raw -z --no-renames --no-abbrev --no-ext-diff --no-textconv \
+       --ignore-submodules=none "$from" "$ref" > "$tmp"; then
+    echo "  !! could not list the changed files: review all of them"; RISKY_N=1; return 0
+  fi
+  shopt -q nocasematch && nocase=1
+  shopt -s nocasematch
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    om=${meta#:}; om=${om%% *}        # ":OLDMODE NEWMODE OLDOID NEWOID STATUS"
+    nm=${meta#:* }; nm=${nm%% *}
+    risky_kind "$path"
+    case "$nm" in
+      120000) RISKY_KIND="symlink${RISKY_KIND:+, $RISKY_KIND}" ;;
+      160000) RISKY_KIND="submodule${RISKY_KIND:+, $RISKY_KIND}" ;;
+      100755) [[ "$om" == 100755 ]] || RISKY_KIND="executable${RISKY_KIND:+, $RISKY_KIND}" ;;
+    esac
+    [[ -n "$RISKY_KIND" ]] || continue
+    n=$((n + 1))
+    [[ $n -gt 50 ]] || list="$list$(printf '  !! %-24s %s' "$RISKY_KIND" "${path//$'\n'/?}")"$'\n'
+  done < "$tmp"
+  [[ -n "$nocase" ]] || shopt -u nocasematch
+  RISKY_N=$n
+  [[ $n -gt 0 ]] || return 0
+  echo "  $n changed file(s) can run code on this machine or in CI; review them first:"
+  printf '%s' "$list" | sanitize | cut -c 1-200
+  [[ $n -le 50 ]] || echo "  ... and $((n - 50)) more"
+}
+
+# Secrets in what a push of REF would publish from clone C to REMOTE (the commits none of its
+# remote-tracking branches has): every commit's added lines (a secret added and removed again is still in the
+# history) and the commit messages. Two checks:
+#  - the sandbox's own AI credentials: plain copies of anything pinned in state/pins.json
+#    (proxy/pins.py find_pinned), by hash, so no false positives;
+#  - gitleaks, if installed: run from an empty directory with --ignore-gitleaks-allow, so the
+#    branch can't switch it off with a .gitleaks.toml, .gitleaksignore or "gitleaks:allow".
+# Both find careless leaks, not a determined agent (it can encode or split a secret). Sets
+# PINNED_N and LEAKS_N.
+secret_scan() {
+  local c="$1" remote="$2" ref="$3" d in map msg out json n line rule label f
+  PINNED_N=0 LEAKS_N=0
+  d=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-scan.XXXXXX"); add_cleanup "$d"
+  in="$d/added" map="$d/map" msg="$d/messages" json="$d/report.json"
+  mkdir "$d/empty"
+  # Added lines (without the +), and for each its "commit path:line" for the report.
+  hgit -C "$c" log -p -U0 --no-ext-diff --no-textconv --no-color --diff-merges=first-parent \
+      --format='%H' "$ref" --not --remotes="$remote" 2>/dev/null \
+    | awk -v added="$in" -v map="$map" '
+        /^[0-9a-f]{40}$|^[0-9a-f]{64}$/ { sha = substr($0, 1, 10); next }
+        /^\+\+\+ / { path = substr($0, 5); sub(/^b\//, "", path); print substr($0, 2) > added; print sha " (path)" > map; next }
+        /^@@ / { split($3, h, ","); ln = substr(h[1], 2) + 0; next }
+        /^\+/ { print substr($0, 2) > added; print sha " " path ":" ln > map; ln++ }' || true
+  hgit -C "$c" log --format='%B' "$ref" --not --remotes="$remote" > "$msg" 2>/dev/null || true
+  touch "$in" "$map"
+
+  # 1. Pinned credentials (needs a Python: the host's, else the proxy's).
+  out=""
+  if [[ -r state/pins.json ]]; then
+    out=$(cat "$in" "$msg" | host_python -c 'import sys; sys.path.insert(0, sys.argv[1]); import pins; sys.exit(pins.find_pinned_cli(sys.argv[2]))' \
+            "$ROOT/proxy" "$ROOT/state/pins.json" 2>/dev/null) \
+      || out=$(cat "$in" "$msg" | compose exec -T proxy python3 -c 'import sys; sys.path.insert(0, "/addon"); import pins; sys.exit(pins.find_pinned_cli("/state/pins.json"))' 2>/dev/null) \
+      || out="error"
+  fi
+  if [[ "$out" == error* ]]; then
+    echo "  (could not check for the sandbox's AI credentials: no usable Python here or in the proxy)"
+  elif [[ -n "$out" ]]; then
+    PINNED_N=$(grep -c . <<<"$out")
+    echo "  !! $PINNED_N of the sandbox's own AI credentials (pinned by the proxy) appear in these commits."
+  fi
+
+  # 2. gitleaks.
+  if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "  (gitleaks not installed, brew install gitleaks: only checked for the sandbox's AI credentials)"
+    return 0
+  fi
+  for f in "$in" "$msg"; do
+    rm -f "$json"
+    n=0
+    (cd "$d/empty" && gitleaks stdin --no-banner -l error --redact --ignore-gitleaks-allow \
+       -i "$d/empty" -f json -r "$json" < "$f" >/dev/null 2>&1) || n=$?
+    [[ $n -le 1 && -s "$json" ]] || { [[ $n -le 1 ]] || echo "  (gitleaks failed: exit $n; not checked)"; continue; }
+    while IFS=$'\t' read -r line rule; do
+      [[ "$line" =~ ^[0-9]+$ ]] || continue
+      if [[ "$f" == "$in" ]]; then label=$(sed -n "${line}p" "$map"); else label="commit message"; fi
+      LEAKS_N=$((LEAKS_N + 1))
+      [[ $LEAKS_N -le 20 ]] && printf '  !! %-24s %s\n' "secret? $rule" "$label" | sanitize | cut -c 1-200
+    done < <(jq -r '.[] | "\(.StartLine)\t\(.RuleID)"' "$json" 2>/dev/null)
+  done
+  [[ $LEAKS_N -le 20 ]] || echo "  ... and $((LEAKS_N - 20)) more"
+  [[ $LEAKS_N -eq 0 ]] || echo "  $LEAKS_N possible secret(s) found by gitleaks (values redacted)."
+}
+
+# Put the branches of an `out` into refs/remotes/sandbox/* of host clone C: those in BUNDLE
+# (agent-made, may be empty) by a fetch with fsck, those in KNOWN ("OID BRANCH", from
+# out_transfer: commits C already has) by update-ref. Default: only the BRANCHes asked for,
+# one refspec each; any other head in the bundle is ignored. ALL non-empty: every branch with
+# commits that no remote-tracking ref of C has (sandbox/* aside), via a scratch namespace.
+# Sets HEADS (newline-separated, may be empty).
+import_bundle() {
+  local c="$1" all="$2" bundle="$3" heads="" wanted dst b n out oid keep="" skip="" extra=""
+  shift 3
+  wanted=$(printf '%s\n' "$@")
+  dst=refs/remotes/sandbox; [[ -z "$all" ]] || dst=refs/sandbox-out
+  [[ -z "$bundle" ]] || heads=$(hgit bundle list-heads "$bundle" | awk '$2 ~ /^refs\/heads\// {print substr($2, 12)}')
+  local IFS=$'\n'; set -f
+  set --
+  for b in $heads; do
+    # Names from the bundle header (agent-made): only valid ones go into a refspec.
+    if hgit check-ref-format "refs/heads/$b" && { [[ -n "$all" ]] || grep -qxF -- "$b" <<<"$wanted"; }; then
+      set -- "$@" "+refs/heads/$b:$dst/$b"; keep="$keep$b"$'\n'
+    else extra="$extra$b"$'\n'; fi
+  done
+  IFS=$' \t\n'; set +f
+  if [[ $# -gt 0 ]]; then
+    if ! out=$(hgit -C "$c" fetch -q --no-recurse-submodules --no-tags --no-write-fetch-head \
+                 "$bundle" "$@" 2>&1); then
+      printf '%s\n' "$out" | sanitize >&2; rm -f "$bundle"; die "Fetch from the bundle failed (bundle deleted)."
+    fi
+    [[ -z "$out" ]] || printf '%s\n' "$out" | sanitize >&2
+  fi
+  # Branches whose commit the clone already has: just the ref.
+  while read -r oid b; do
+    [[ -n "$oid" ]] || continue
+    { [[ -n "$all" ]] || grep -qxF -- "$b" <<<"$wanted"; } || continue
+    ! grep -qxF -- "$b" <<<"$keep" || continue
+    hgit -C "$c" update-ref -m "sandbox out" "$dst/$b" "$oid" || die "Could not set $dst/$b."
+    keep="$keep$b"$'\n'
+  done <<<"${KNOWN:-}"
+  if [[ -n "$extra" ]]; then
+    echo "Ignored (in the bundle, not requested):"; printf '%s' "$extra" | sanitize | sed 's/^/  /'
+  fi
+  if [[ -z "$all" ]]; then
+    [[ -n "$keep" ]] || die "The bundle has none of the requested branches."
+    HEADS="${keep%$'\n'}"
+    return 0
+  fi
+  heads=$keep keep=""
+  local IFS=$'\n'; set -f
+  for b in $heads; do
+    hgit -C "$c" rev-parse -q --verify "refs/sandbox-out/$b" >/dev/null || continue
+    n=$(hgit -C "$c" rev-list --count "refs/sandbox-out/$b" --not --exclude='sandbox/*' --remotes)  # relative to refs/remotes/
+    if [[ "$n" -gt 0 ]]; then
+      hgit -C "$c" update-ref -m "sandbox out --all" "refs/remotes/sandbox/$b" "refs/sandbox-out/$b"
+      keep="$keep$b"$'\n'
+    else skip="$skip$b"$'\n'; fi
+  done
+  hgit -C "$c" for-each-ref --format='delete %(refname)' refs/sandbox-out | hgit -C "$c" update-ref --stdin
+  IFS=$' \t\n'; set +f
+  if [[ -n "$skip" ]]; then
+    echo
+    echo "Skipped (no commits beyond the clone's remotes):"
+    printf '%s' "$skip" | sanitize | sed 's/^/  /'
+  fi
+  HEADS="${keep%$'\n'}"
+}
+
 # Export, then fetch the bundle's branches into refs/remotes/sandbox/* of a clone the user
 # made on the host, and create / fast-forward local branches. Nothing is pushed: the user
 # reviews and pushes from the clone. REPO and CLONE are optional (see usage()).
 repo_out() {
   local usage="usage: sandbox out [--all] [--lazygit] [REPO] [CLONE] [REF...]"
-  local c rel lg="" all="" heads keep skip b n lb up base remote IFS
+  local c rel lg="" all="" r b lb up base remote IFS
   while [[ "${1:-}" == -* ]]; do
     case "$1" in -l|--lazygit) lg=1 ;; -a|--all) all=1 ;; *) die "$usage" ;; esac
     shift
@@ -700,65 +1193,64 @@ $usage"
     [[ $# -eq 0 ]] || die "--all imports every branch; don't name REFs too.
 $usage"
     set -- --branches
-  fi
-  export_bundle "$SANDBOX_DIR/$rel" "$@"
-  record_repo "$c" "$rel"
-  heads=$(hgit bundle list-heads "$BUNDLE" | awk '$2 ~ /^refs\/heads\// {print substr($2, 12)}')
-  [[ -n "$heads" ]] || die "The bundle has no branches (only refs/heads/* are imported)."
-  if [[ -z "$all" ]]; then
-    hgit -C "$c" fetch -q --no-recurse-submodules --no-tags --no-write-fetch-head \
-      "$BUNDLE" '+refs/heads/*:refs/remotes/sandbox/*' || { rm -f "$BUNDLE"; die "Fetch from the bundle failed (bundle deleted)."; }
   else
-    # --all: fetch into a scratch namespace, then keep only the branches with commits that no
-    # remote-tracking ref of the clone has (sandbox/* aside): the agent's new work, not copies
-    # of main or leftover worktree branches. refs/remotes/sandbox/* of the others is untouched.
-    hgit -C "$c" fetch -q --no-recurse-submodules --no-tags --no-write-fetch-head \
-      "$BUNDLE" '+refs/heads/*:refs/sandbox-out/*' || { rm -f "$BUNDLE"; die "Fetch from the bundle failed (bundle deleted)."; }
-    keep="" skip=""
-    IFS=$'\n'; set -f
-    for b in $heads; do
-      n=$(hgit -C "$c" rev-list --count "refs/sandbox-out/$b" --not --exclude='refs/remotes/sandbox/*' --remotes)
-      if [[ "$n" -gt 0 ]]; then
-        hgit -C "$c" update-ref -m "sandbox out --all" "refs/remotes/sandbox/$b" "refs/sandbox-out/$b"
-        keep="$keep$b"$'\n'
-      else skip="$skip$b"$'\n'; fi
+    # Branches only, as full refnames: a bare name is resolved inside the container, where a
+    # tag of the same name would win over the branch.
+    for r in "$@"; do
+      b=${r#refs/heads/}
+      hgit check-ref-format "refs/heads/$b" \
+        || die "Not a branch name: $(printf '%s' "$r" | sanitize) (out brings out branches)."
+      set -- "$@" "refs/heads/$b"; shift
     done
-    hgit -C "$c" for-each-ref --format='delete %(refname)' refs/sandbox-out | hgit -C "$c" update-ref --stdin
+  fi
+  rel=$(sandbox_rel "$SANDBOX_DIR/$rel") || exit 1   # also a recorded one: still inside, still there
+  require_git_fsck
+  out_transfer "$c" "$rel" "$@"
+  record_repo "$c" "$rel"
+  # The branches asked for (default: the one checked out in the sandbox repo). --all: every
+  # branch with commits that no remote-tracking ref of the clone has (sandbox/* aside): the
+  # agent's new work, not copies of main or leftover worktree branches.
+  if [[ -n "$all" ]]; then import_bundle "$c" 1 "$BUNDLE"
+  else
+    IFS=$'\n'; set -f
+    # shellcheck disable=SC2086  # newline-separated branch names, validated by out_transfer
+    set -- $OUT_BRANCHES
     IFS=$' \t\n'; set +f
-    if [[ -n "$skip" ]]; then
-      echo
-      echo "Skipped (no commits beyond the clone's remotes):"
-      printf '%s' "$skip" | sanitize | sed 's/^/  /'
-    fi
-    heads="${keep%$'\n'}"
-    if [[ -z "$heads" ]]; then
-      echo; echo "No sandbox branch has new commits."
-      return 0
-    fi
+    import_bundle "$c" "" "$BUNDLE" "$@"
+  fi
+  if [[ -z "$HEADS" ]]; then
+    echo; echo "No sandbox branch has new commits."
+    return 0
   fi
 
   IFS=$'\n'; set -f
-  for b in $heads; do
+  for b in $HEADS; do
     # Compare with the upstream of the clone's branch of the same name, else of its HEAD.
+    # Full refnames throughout: the agent picks branch names (see local_risk).
     lb=$b
     up=$(hgit -C "$c" for-each-ref --format='%(refname)%09%(upstream)' refs/heads \
            | awk -F '\t' -v r="refs/heads/$b" '$1 == r {print $2}')
     if [[ -z "$up" ]]; then
-      lb=$(hgit -C "$c" symbolic-ref -q --short HEAD || true)
-      up=$(hgit -C "$c" for-each-ref --format='%(upstream)' "refs/heads/$lb" | head -n 1)
+      lb=$(hgit -C "$c" symbolic-ref -q HEAD || true); lb=${lb#refs/heads/}
+      [[ -z "$lb" ]] || up=$(hgit -C "$c" for-each-ref --format='%(refname)%09%(upstream)' refs/heads \
+                               | awk -F '\t' -v r="refs/heads/$lb" '$1 == r {print $2}')
     fi
     base=${up:-HEAD}
-    remote=$(hgit -C "$c" config --get "branch.$lb.remote" || echo origin)
+    remote=origin
+    [[ -z "$lb" ]] || remote=$(hgit -C "$c" config --get "branch.$lb.remote" || echo origin)
     echo
-    echo "== sandbox/$b: $(hgit -C "$c" rev-list --count "$base..refs/remotes/sandbox/$b") new commit(s) vs ${base#refs/remotes/}"
+    printf '== sandbox/%s: %s new commit(s) vs %s\n' "$b" \
+      "$(hgit -C "$c" rev-list --count "$base..refs/remotes/sandbox/$b")" "${base#refs/remotes/}" | sanitize
     hgit -C "$c" --no-pager log --no-decorate --format='%h %<(14,trunc)%an %s' -n 50 \
       "$base..refs/remotes/sandbox/$b" | sanitize
     hgit -C "$c" --no-pager diff --stat --no-ext-diff --no-textconv "$base...refs/remotes/sandbox/$b" 2>/dev/null \
       | sanitize || true
+    risky_changes "$c" "$base" "refs/remotes/sandbox/$b"
     local_branch "$c" "$b"
-    printf '  review:  git -C %q log -p --no-ext-diff %q..%q\n' "$c" "${base#refs/remotes/}" "sandbox/$b"
+    printf '  review:  git -C %q log -p --no-ext-diff %q..%q\n' "$c" "$base" "refs/remotes/sandbox/$b"
     printf '  push:    sandbox git-push %q %q   (to %s)\n' "$c" "$b" "$remote"
   done
+  IFS=$' \t\n'; set +f
   echo
   echo "Nothing was pushed. Review the full diff (CI config too: pushing may run it) before pushing."
   if [[ -n "$lg" ]]; then
@@ -767,28 +1259,66 @@ $usage"
   fi
 }
 
+# out, then git-push for the branches that came out: the same two code paths, so every check
+# (fsck, size cap, name rules, risky changes, secrets scan) and the per-branch preview and
+# prompt stay as they are.
+out_pipeline() {
+  local usage="usage: sandbox out-pipeline [--all] [-y] [-f] [--allow-leaks] [REPO] [CLONE] [BRANCH...]"
+  local out_flags=() push_flags=() b heads=()
+  while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+      -a|--all) out_flags+=(--all) ;;
+      -y|--yes|-f|--force|--allow-leaks) push_flags+=("$1") ;;
+      *) die "$usage" ;;
+    esac
+    shift
+  done
+  HEADS=""
+  repo_out ${out_flags[@]+"${out_flags[@]}"} "$@"
+  IFS=$' \t\n'; set +f
+  [[ -n "$HEADS" ]] || return 0
+  while IFS= read -r b; do [[ -z "$b" ]] || heads+=("$b"); done <<<"$HEADS"
+  echo
+  printf '== Pushing: %s\n' "${heads[*]}" | sanitize
+  git_push ${push_flags[@]+"${push_flags[@]}"} "$HOST_CLONE" "${heads[@]}"
+}
+
 # Point the local branch B of clone C at refs/remotes/sandbox/B, refs only: create it if
 # missing, fast-forward it if it is behind. Never a branch checked out in any worktree (that
-# would need a checkout, i.e. writing agent files with the clone's filters), never a rewind.
+# would need a checkout, i.e. writing agent files with the clone's filters), never a rewind,
+# never the default branch (unreviewed agent commits on the user's main), never a name that
+# local_risk refuses.
 local_branch() {
-  local c="$1" b="$2" new old
+  local c="$1" b="$2" new old why wt
   new=$(hgit -C "$c" rev-parse -q --verify "refs/remotes/sandbox/$b^{commit}") || return 0
-  if hgit -C "$c" worktree list --porcelain | grep -qxF "branch refs/heads/$b"; then
-    old=$(hgit -C "$c" rev-parse -q --verify "refs/heads/$b" || true)
-    [[ "$old" == "$new" ]] || printf '  local:   %s is checked out, not moved. After review:  git -C %q merge --ff-only %q\n' \
-      "$b" "$c" "sandbox/$b"
+  why=$(local_risk "$c" "$b")
+  if [[ -n "$why" ]]; then
+    printf '  local:   no local branch: %s. Review it as refs/remotes/sandbox/%s\n' "$why" "$b" | sanitize
     return 0
   fi
-  if ! old=$(hgit -C "$c" rev-parse -q --verify "refs/heads/$b"); then
-    hgit -C "$c" update-ref -m "sandbox out" "refs/heads/$b" "$new" "" \
-      && echo "  local:   created branch $b"
-  elif [[ "$old" == "$new" ]]; then
+  # Captured, then searched: `git ... | grep -q` can fail under pipefail (SIGPIPE) and would
+  # read as "not checked out". Without case, like local_risk.
+  wt=$(hgit -C "$c" worktree list --porcelain | tr '[:upper:]' '[:lower:]')
+  old=$(hgit -C "$c" rev-parse -q --verify "refs/heads/$b" || true)
+  if grep -qxF "branch refs/heads/$(lower "$b")" <<<"$wt"; then
+    [[ "$old" == "$new" ]] || printf '  local:   %s is checked out, not moved. After review:  git -C %q merge --ff-only %q\n' \
+      "$b" "$c" "refs/remotes/sandbox/$b"
+    return 0
+  fi
+  if [[ "$old" == "$new" ]]; then
     echo "  local:   $b already there"
+  elif is_default_branch "$c" "$b"; then
+    # `git fetch .` updates a branch that isn't checked out, fast-forward only.
+    printf '  local:   %s is the default branch, not moved. After review:  git -C %q fetch . %q\n' \
+      "$b" "$c" "refs/remotes/sandbox/$b:refs/heads/$b"
+  elif [[ -z "$old" ]]; then
+    if hgit -C "$c" update-ref -m "sandbox out" "refs/heads/$b" "$new" ""; then echo "  local:   created branch $b"
+    else echo "  local:   could not create branch $b"; fi
   elif hgit -C "$c" merge-base --is-ancestor "$old" "$new"; then
-    hgit -C "$c" update-ref -m "sandbox out" "refs/heads/$b" "$new" "$old" \
-      && echo "  local:   fast-forwarded $b"
+    if hgit -C "$c" update-ref -m "sandbox out" "refs/heads/$b" "$new" "$old"; then echo "  local:   fast-forwarded $b"
+    else echo "  local:   could not move branch $b"; fi
   else
-    echo "  local:   $b has diverged from sandbox/$b, not moved"
+    echo "  local:   $b has diverged from refs/remotes/sandbox/$b, not moved"
   fi
 }
 
@@ -796,9 +1326,10 @@ local_branch() {
 # showing what goes out and asking. Runs the user's own git in the user's own clone (their
 # remote, credentials and hooks); a plain push, so a non-fast-forward is refused by the remote.
 git_push() {
-  local usage="usage: sandbox git-push [-y] [-f] [CLONE] [BRANCH...]" yes="" force="" c b ref remote base n ans def lost
+  local usage="usage: sandbox git-push [-y] [-f] [--allow-leaks] [CLONE] [BRANCH...]" yes="" force="" leaks=""
+  local c b ref remote base n ans lost lease note why
   while [[ "${1:-}" == -* ]]; do
-    case "$1" in -y|--yes) yes=1 ;; -f|--force) force=1 ;; *) die "$usage" ;; esac
+    case "$1" in -y|--yes) yes=1 ;; -f|--force) force=1 ;; --allow-leaks) leaks=1 ;; *) die "$usage" ;; esac
     shift
   done
   if [[ $# -ge 1 ]] && is_clone "$1"; then host_clone "$1"; shift; else cwd_clone; fi
@@ -818,45 +1349,53 @@ $(printf '%s\n' "$n" | sanitize | sed 's/^/  /')"
     remote=$(hgit -C "$c" config --get "branch.$b.remote" || true)
     case "$remote" in ""|.|sandbox) remote=origin ;; esac
     hgit -C "$c" remote get-url "$remote" >/dev/null 2>&1 || die "$c has no remote '$remote'."
-    if [[ -n "$force" ]]; then
-      # Never rewrite the remote's default branch (its HEAD; main/master if unknown).
-      def=$(hgit -C "$c" symbolic-ref -q --short "refs/remotes/$remote/HEAD" 2>/dev/null || true)
-      def=${def#"$remote"/}
-      case "$b" in "${def:-main}"|main|master)
-        die "Refusing to force-push $b, the default branch of $remote. Push it without -f." ;;
-      esac
+    why=$(push_risk "$c" "$remote" "$b")
+    [[ -z "$why" ]] || die "Not pushing $(printf '%s' "$b" | sanitize): $why. Rename it in the sandbox, or push it yourself."
+    # Never rewrite the remote's default branch (its HEAD; main/master always).
+    if [[ -n "$force" ]] && is_default_branch "$c" "$b"; then
+      die "Refusing to force-push $b, the default branch of $remote. Push it without -f."
     fi
-    if hgit -C "$c" rev-parse -q --verify "refs/remotes/$remote/$b" >/dev/null; then base="$remote/$b"
-    elif hgit -C "$c" rev-parse -q --verify "refs/remotes/$remote/HEAD" >/dev/null; then base="$remote/HEAD"
+    # Full refnames: a local branch named like origin/B (agent-chosen names) would otherwise
+    # stand in for the remote's branch, and the preview would hide commits that get pushed.
+    if hgit -C "$c" rev-parse -q --verify "refs/remotes/$remote/$b" >/dev/null; then base="refs/remotes/$remote/$b"
+    elif hgit -C "$c" rev-parse -q --verify "refs/remotes/$remote/HEAD" >/dev/null; then base="refs/remotes/$remote/HEAD"
     else base=""; fi
     echo
     if [[ -n "$base" ]]; then
-      echo "== sandbox/$b -> $remote $b: $(hgit -C "$c" rev-list --count "$base..$ref") commit(s) not on $base (as last fetched)"
+      echo "== sandbox/$b -> $remote $b: $(hgit -C "$c" rev-list --count "$base..$ref") commit(s) not on ${base#refs/remotes/} (as last fetched)"
       hgit -C "$c" --no-pager log --no-decorate --format='%h %<(14,trunc)%an %s' -n 50 "$base..$ref" | sanitize
       hgit -C "$c" --no-pager diff --stat --no-ext-diff --no-textconv "$base...$ref" 2>/dev/null | sanitize || true
     else
       echo "== sandbox/$b -> $remote $b (nothing fetched from $remote to compare with)"
       hgit -C "$c" --no-pager log --no-decorate --format='%h %<(14,trunc)%an %s' -n 20 "$ref" | sanitize
     fi
-    lost=""
-    if [[ -n "$force" ]] && hgit -C "$c" rev-parse -q --verify "refs/remotes/$remote/$b" >/dev/null; then
-      lost=$(hgit -C "$c" rev-list --count "$ref..refs/remotes/$remote/$b")
+    risky_changes "$c" "$base" "$ref"
+    note=""; [[ $RISKY_N -eq 0 ]] || note=" ($RISKY_N flagged file(s) above)"
+    secret_scan "$c" "$remote" "$ref"
+    [[ $PINNED_N -eq 0 ]] || die "Not pushing $b: it contains the sandbox's own AI credentials (no override). Remove them from the branch's history in the sandbox, and consider rotating them."
+    [[ $LEAKS_N -eq 0 || -n "$leaks" ]] \
+      || die "Not pushing $b: gitleaks found possible secrets (above). If they are false positives: sandbox git-push --allow-leaks ..."
+    [[ $LEAKS_N -eq 0 ]] || note="$note (gitleaks findings allowed)"
+    lost="" lease=""
+    if [[ -n "$force" ]] && lease=$(hgit -C "$c" rev-parse -q --verify "refs/remotes/$remote/$b"); then
+      lost=$(hgit -C "$c" rev-list --count "$ref..$lease")
       if [[ "$lost" -gt 0 ]]; then
         echo "-- force: these $lost commit(s) on $remote/$b (as last fetched) are replaced:"
         hgit -C "$c" --no-pager log --no-decorate --format='%h %<(14,trunc)%an %s' -n 50 \
-          "$ref..refs/remotes/$remote/$b" | sanitize
+          "$ref..$lease" | sanitize
       fi
     fi
     if [[ -z "$yes" ]]; then
       [[ -t 0 ]] || die "Not a terminal: confirm with sandbox git-push -y."
-      if [[ -n "$force" ]]; then read -r -p "FORCE-push sandbox/$b to $remote as $b? [y/N] " ans
-      else read -r -p "Push sandbox/$b to $remote as $b? [y/N] " ans; fi
+      if [[ -n "$force" ]]; then read -r -p "FORCE-push sandbox/$b to $remote as $b$note? [y/N] " ans
+      else read -r -p "Push sandbox/$b to $remote as $b$note? [y/N] " ans; fi
       [[ "$ans" == [yY] || "$ans" == [yY][eE][sS] ]] || { echo "Skipped $b."; continue; }
     fi
     if [[ -n "$force" ]]; then
-      # --force-with-lease: refused if the remote branch moved since the last fetch (someone
-      # else pushed), so only the commits shown above can be replaced.
-      git -C "$c" push --force-with-lease="refs/heads/$b" "$remote" "$ref:refs/heads/$b" \
+      # --force-with-lease on the commit shown above (none: the branch must not exist yet):
+      # refused if the remote branch moved since (someone else pushed), so only the commits
+      # listed can be replaced.
+      git -C "$c" push --force-with-lease="refs/heads/$b:$lease" "$remote" "$ref:refs/heads/$b" \
         || die "Force-push of $b failed (if the remote moved: git fetch $remote, review, retry)."
     else
       git -C "$c" push "$remote" "$ref:refs/heads/$b" || die "Push of $b failed (not a fast-forward? review, then sandbox git-push -f)."
@@ -870,8 +1409,69 @@ $(printf '%s\n' "$n" | sanitize | sed 's/^/  /')"
 # host_clone). The bundle is streamed into the container over stdin, never written into
 # SANDBOX_DIR by the host (the agent could plant a symlink there). Default refs: HEAD, local
 # branches and tags; not --all, which would include refs/stash (uncommitted work) and remotes.
+# Default `in` to a sandbox repo that exists: send only what it lacks. The container lists
+# its origin/* branches and tags ("OID REFNAME": agent-controlled, validated, and only used to
+# leave things out, which can only cost the agent). Refs it has at the same commit aren't
+# sent; commits it has that clone C has too become prerequisites, except any that a ref being
+# sent is reachable from (git bundle silently drops such a ref). Writes rev lines for
+# `git bundle create --stdin` to FILE (no plain ref in it: nothing to send). Returns 1 when
+# the repo isn't there: send everything.
+in_revs() {
+  local c="$1" name="$2" f="$3" have send neg keep="" n m head IFS
+  have=$(compose exec -T -u agent sandbox sh -c '
+    cd "/workspace/$1" 2>/dev/null && git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 3
+    git for-each-ref --format="%(objectname) %(refname)" refs/remotes/origin refs/tags' _ "$name" \
+    </dev/null 2>/dev/null) || return 1
+  have=$(grep -E '^[0-9a-f]{40}([0-9a-f]{24})? refs/(remotes/origin|tags)/[A-Za-z0-9._/+-]+$' <<<"$have" \
+           | head -n 100000 || true)
+  # This clone's branches as the repo there names them (refs/remotes/origin/B), minus the ones
+  # it has at the same commit, then back to refs/heads/B.
+  send=$(hgit -C "$c" for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags \
+           | sed 's| refs/heads/| refs/remotes/origin/|' | grep -vxF -f <(printf '%s\n' "$have") \
+           | awk '{print $2}' | sed 's|^refs/remotes/origin/|refs/heads/|' || true)
+  : > "$f"; : > "$f.known"
+  [[ -n "$send" ]] || return 0
+  neg=$(awk '{print $1}' <<<"$have" | sort -u \
+          | hgit -C "$c" cat-file --batch-check='%(objecttype) %(objectname)' | awk '$1 == "commit" {print $2}')
+  IFS=$'\n'; set -f
+  if [[ -n "$neg" ]]; then
+    set --
+    for n in $neg; do set -- "$@" "--merged=$n"; done
+    # Captured, then searched: `... | grep -q` can fail under pipefail (SIGPIPE).
+    m=$(hgit -C "$c" for-each-ref --format='%(refname)' "$@" refs/heads refs/tags)
+    # A ref on a commit the repo there has (reachable from what it has) can't be in the bundle
+    # (git drops a ref whose commit is a prerequisite): send it as "OID REF" for the repo there
+    # to set (it checks it has the commit). Branches and tags that point at a commit; an
+    # annotated tag's object may be missing there, so it stays in the bundle (see below).
+    if grep -qxF -f <(printf '%s\n' "$send") <<<"$m"; then
+      hgit -C "$c" for-each-ref --format='%(objectname) %(objecttype) %(refname)' refs/heads refs/tags \
+        | awk 'FILENAME != "-" && FNR == NR {mrg[$0] = 1; next}
+               FILENAME != "-" {snd[$0] = 1; next}
+               $2 == "commit" && ($3 in mrg) && ($3 in snd) {print $1, $3}' \
+            <(printf '%s\n' "$m") <(printf '%s\n' "$send") - \
+        | sed 's| refs/heads/| refs/remotes/origin/|' > "$f.known" || true
+      send=$(sed 's| refs/remotes/origin/| refs/heads/|' "$f.known" | awk '{print $2}' \
+               | grep -vxF -f - <(printf '%s\n' "$send") || true)
+    fi
+    if [[ -n "$send" ]] && grep -qxF -f <(printf '%s\n' "$send") <<<"$m"; then
+      for n in $neg; do
+        m=$(hgit -C "$c" for-each-ref --format='%(refname)' --merged="$n" refs/heads refs/tags)
+        grep -qxF -f <(printf '%s\n' "$send") <<<"$m" || keep="$keep$n"$'\n'
+      done
+      neg=$keep
+    fi
+  fi
+  # HEAD too (the repo there gets it as FETCH_HEAD), when its branch is sent.
+  head=$(hgit -C "$c" symbolic-ref -q HEAD || true)
+  if [[ -n "$head" ]] && grep -qxF -- "$head" <<<"$send"; then send="$send"$'\n'HEAD; fi
+  if [[ -n "$send" ]]; then
+    { printf '%s\n' "$send"; for n in $neg; do printf '^%s\n' "$n"; done; } > "$f"
+  fi
+  IFS=$' \t\n'; set +f
+}
+
 repo_in() {
-  local usage="usage: sandbox in [--as NAME] [CLONE] [REF...]" name="" c t out first
+  local usage="usage: sandbox in [--as NAME] [CLONE] [REF...]" name="" c t out first revs="" uname uemail known=""
   if [[ "${1:-}" == --as ]]; then name="${2:?$usage}"; shift 2; fi
   if [[ $# -ge 1 ]] && is_clone "$1"; then host_clone "$1"; shift; else cwd_clone; fi
   c="$HOST_CLONE"
@@ -883,31 +1483,71 @@ repo_in() {
   [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] \
     || die "Bad name '$name' (letters, digits, . _ -; use --as NAME)."
   running || die "The sandbox isn't running (sandbox up)."
+  # Commit identity: what git resolves in this clone (global config, includeIf, the clone's
+  # own), so work and personal repos commit as they do on the host. Empty: the global one.
+  uname=$(hgit -C "$c" config user.name 2>/dev/null || true)
+  uemail=$(hgit -C "$c" config user.email 2>/dev/null || true)
+  [[ "$uname" =~ ^[^\<\>]{1,200}$ && "$uname" != *$'\n'* ]] || uname=""
+  [[ "$uemail" =~ ^[^[:space:]\<\>]{1,200}$ ]] || uemail=""
+  t=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-send.XXXXXX"); add_cleanup "$t"
   if [[ $# -eq 0 ]]; then
     set -- --branches --tags
     ! hgit -C "$c" symbolic-ref -q HEAD >/dev/null || set -- HEAD "$@"
     first=$(hgit -C "$c" symbolic-ref -q --short HEAD || true)
+    # The repo is there already: only what it lacks.
+    if in_revs "$c" "$name" "$t/revs"; then
+      known=$(cat "$t/revs.known")
+      if ! grep -q '^[^^]' "$t/revs" && [[ -z "$known" ]]; then
+        echo "Nothing to send: /workspace/$name has every branch and tag of $c."
+        if [[ -n "$uemail" ]]; then
+          compose exec -T -u agent sandbox sh -c 'git -C "/workspace/$1" config user.email "$3"
+            if [ -n "$2" ]; then git -C "/workspace/$1" config user.name "$2"; fi' _ "$name" "$uname" "$uemail" \
+            </dev/null >/dev/null 2>&1 || true
+        fi
+        record_repo "$c" "$name"
+        return 0
+      fi
+      revs="$t/revs"
+    fi
   else
     first="${1#refs/heads/}"
   fi
-  t=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-send.XXXXXX"); add_cleanup "$t"
-  out=$(hgit -C "$c" bundle create -q "$t/b.bundle" "$@" 2>&1) \
+  if [[ -n "$revs" ]] && ! grep -q '^[^^]' "$revs"; then : > "$t/b.bundle"   # only refs to set
+  elif [[ -n "$revs" ]]; then out=$(hgit -C "$c" bundle create -q "$t/b.bundle" --stdin < "$revs" 2>&1)
+  else out=$(hgit -C "$c" bundle create -q "$t/b.bundle" "$@" 2>&1); fi \
     || die "git bundle create failed in $c: $(printf '%s' "$out" | sanitize)"
   echo "Sending $c as /workspace/$name:"
-  hgit bundle list-heads "$t/b.bundle" | awk '{print $2}' | sanitize | sed 's/^/  /'
+  [[ ! -s "$t/b.bundle" ]] || hgit bundle list-heads "$t/b.bundle" | awk '{print $2}' | sanitize | sed 's/^/  /'
+  [[ -z "$known" ]] || awk '{sub("^refs/remotes/origin/", "refs/heads/", $2); print "  " $2 "   (a commit it has: ref only)"}' <<<"$known" | sanitize
   # In the sandbox, as the agent. The latest bundle stays at ~/.cache/sandbox-send/NAME.bundle
   # (origin of a repo this created), so `git fetch origin` there also gets the last send.
+  # Its output is sanitized: git runs the agent's hooks there, which can print anything.
   compose exec -T -u agent sandbox bash -c '
     set -eu
     name=$1 first=$2 dest=/workspace/$1
     dir=$HOME/.cache/sandbox-send; mkdir -p "$dir"
     b=$dir/$name.bundle tmp=$(mktemp "$dir/.in.XXXXXX")
-    cat > "$tmp"; mv -f "$tmp" "$b"
+    cat > "$tmp"
+    # Empty: only refs to set (below); the last bundle stays as it is.
+    if [ -s "$tmp" ]; then mv -f "$tmp" "$b"; else rm -f "$tmp"; b=""; fi
     if [ -e "$dest" ]; then
       git -C "$dest" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
         || { echo "$dest exists and is not a git work tree; use --as NAME" >&2; exit 1; }
-      git -C "$dest" fetch -q --tags "$b" "+refs/heads/*:refs/remotes/origin/*"
-      if [ -n "$(git bundle list-heads "$b" HEAD)" ]; then
+      [ -z "$b" ] || git -C "$dest" fetch -q --tags "$b" "+refs/heads/*:refs/remotes/origin/*"
+      # "OID REF" lines: refs on commits this repo has. Branches as fetch would set them; tags
+      # only when missing (fetch --tags never moves a tag either).
+      printf "%s\n" "$5" | while read -r oid ref; do
+        [ -n "$oid" ] || continue
+        printf "%s %s\n" "$oid" "$ref" | grep -Eqx "[0-9a-f]{40}([0-9a-f]{24})? refs/(remotes/origin|tags)/[A-Za-z0-9._/+-]+" \
+          && git check-ref-format "$ref" && git -C "$dest" cat-file -e "$oid^{commit}" 2>/dev/null \
+          || { echo "skipped $ref (not a commit here)" >&2; continue; }
+        case "$ref" in
+          refs/tags/*) git -C "$dest" rev-parse -q --verify "$ref" >/dev/null \
+                         || git -C "$dest" update-ref "$ref" "$oid" "" ;;
+          *) git -C "$dest" update-ref "$ref" "$oid" ;;
+        esac
+      done
+      if [ -n "$b" ] && [ -n "$(git bundle list-heads "$b" HEAD)" ]; then
         git -C "$dest" fetch -q "$b" HEAD   # last, so FETCH_HEAD is the sent HEAD
         echo "Fetched into $dest: branches as origin/*, the sent HEAD as FETCH_HEAD. Merge or rebase there (nothing was checked out)."
       else
@@ -927,7 +1567,10 @@ repo_in() {
         git -C "$dest" checkout -q "$first"
       fi
       echo "Cloned into $dest ($(git -C "$dest" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "nothing checked out"))."
-    fi' _ "$name" "$first" < "$t/b.bundle" \
+    fi
+    if [ -n "$3" ]; then git -C "$dest" config user.name "$3"; fi
+    if [ -n "$4" ]; then git -C "$dest" config user.email "$4"; echo "Commits there as: $3 <$4>"; fi' \
+    _ "$name" "$first" "$uname" "$uemail" "$known" < "$t/b.bundle" 2>&1 | sanitize \
     || die "Sending into the sandbox failed."
   record_repo "$c" "$name"
 }
@@ -1096,6 +1739,9 @@ Usage: sandbox <command>
   logs [-f]     audit log summary (-f full JSON)
   web           browse recorded flows in mitmweb at http://127.0.0.1:8081
   status        show containers
+  shell-init [zsh|bash]
+                shell code that makes git refuse to run under SANDBOX_DIR (prompts, plugins,
+                you): eval "\$(sandbox shell-init)" in ~/.zshrc, after the prompt setup
   selftest [--modes]
                 end-to-end security checks of the running stack (containers, network, policy
                 enforcement; audit log as oracle). --modes also tests log mode and a corrupt
@@ -1118,29 +1764,47 @@ Getting a repo in:
                 bundle CLONE (default: HEAD, local branches, tags; not stashes) and stream it
                 in: first time git clone into /workspace/NAME (NAME = recorded, else CLONE's
                 dir name), later git fetch there (branches as origin/*; your work in the
-                sandbox is untouched). Run it again after a merge to refresh origin/*
+                sandbox is untouched; only what it lacks is sent, unless REFs are named).
+                The repo there commits as CLONE does (its user.name / user.email).
+                Run it again after a merge to refresh origin/*
                 (to work inside the sandbox: shell)
 
 Getting commits out:
-  export REPO [REF...]      git bundle of REFS (default: checked-out branch) -> bundles/
+  export REPO [REF...]      self-contained git bundle of REFS (default: checked-out branch)
+                            -> bundles/
   out [--all] [--lazygit] [REPO] [CLONE] [REF...]
-                export, then fetch the bundle into CLONE as refs/remotes/sandbox/*, show the
-                new commits, and create the local branch of the same name or fast-forward it
-                (never one that is checked out). --all: every branch of REPO that has
-                commits not on CLONE's remotes yet. --lazygit: then open lazygit in CLONE.
-                To name REFs, name REPO (or CLONE) too
-  git-push [-y] [-f] [CLONE] [BRANCH...]
+                bring the branches asked for into CLONE as refs/remotes/sandbox/* (a
+                bundle of only the commits CLONE lacks, saved in bundles/), show the new
+                commits and the changed files that can run code (CI, hooks, build files,
+                editor/agent config, symlinks), and create the local branch of the same
+                name or fast-forward it: never one that is checked out, never the default
+                branch, never a name that would shadow a remote's branches (origin/x), a
+                tag or another branch. --all: every branch
+                of REPO that has commits not on CLONE's remotes yet. --lazygit: then open
+                lazygit in CLONE. To name REFs, name REPO (or CLONE) too
+  git-push [-y] [-f] [--allow-leaks] [CLONE] [BRANCH...]
                 push sandbox/BRANCH (default: the only one) of CLONE to its remote (the
                 branch's remote, else origin) as BRANCH, after showing the commits and asking.
-                -f: force (with lease: refused if the remote branch moved since the last
-                fetch; shows the commits it replaces; never the default branch)
+                Refused if the commits contain the sandbox's own AI credentials, or what
+                gitleaks (if installed) calls a secret: --allow-leaks overrides only that.
+                Refuses a name that differs from a remote branch only in case, or matches
+                a tag. -f: force (with lease: refused if the remote branch moved since the
+                last fetch; shows the commits it replaces; never the default branch)
+  out-pipeline [--all] [-y] [-f] [--allow-leaks] [REPO] [CLONE] [BRANCH...]
+                out, then git-push for the branches that came out: every check of both,
+                each branch still shown and asked (unless -y). --all and REPO / CLONE /
+                BRANCH as for out; -y, -f, --allow-leaks as for git-push
   check REPO    advisory scan of a sandbox repo for hooks/config that would run code in host git
   REPO is a directory under \$SANDBOX_DIR (relative paths: from there, or from the current
   directory if you are inside it).
 
 Egress policy (policy/strict.policy, shipped + policy/local.policy, yours, gitignored):
-  mode [strict|log]        show or switch live (no restart; sessions keep running).
-                           strict (default): allowlist only. log: allow all, tag would-deny
+  mode [strict | log [DURATION]]
+                           show or switch live (no restart; sessions keep running).
+                           strict (default): allowlist only. log: allow all, tag would-deny,
+                           for DURATION (30m, 2h, 1d, at most 7d; forever: until you switch;
+                           default 1h), then strict again (the proxy ends it, on its clock).
+                           The agent can end log mode early, never start it
   policy-check             validate the policy file
   policy-test METHOD URL   what strict mode would do with one request
   policy-report [N]        what was / would be blocked (optionally last N log lines)
@@ -1162,6 +1826,12 @@ Environment:
                     image tags and the Colima VM. A second checkout needs its own; refused if
                     the name belongs to another checkout
   SANDBOX_DIND=0    don't start Docker inside the sandbox even when Sysbox is available
+  SANDBOX_LOG_MODE_FOR=D    how long "mode log" lasts without a DURATION (default 1h)
+  SANDBOX_LOG_UPLOAD_MAX_KB / SANDBOX_LOG_UPLOAD_HOUR_MB
+                    log mode: most sent to hosts strict would refuse, per request or
+                    connection (default 1024 KiB) and per hour in total (default 16 MiB)
+  SANDBOX_BUNDLE_MAX_MB=N   largest bundle export / out accept from the sandbox
+                    (default 2048 MiB)
   SANDBOX_CLAIM=1   record this checkout as owner of existing login volumes that have no
                     recorded owner (made before ownership tracking); once, e.g. with status
   SANDBOX_VM_CPUS / SANDBOX_VM_MEMORY (GiB) / SANDBOX_VM_DISK (GiB)
@@ -1177,7 +1847,7 @@ EOF
 cmd="${1:-help}"; shift || true
 case "$cmd" in help|-h|--help) ;; *) validate_sandbox_dir ;; esac
 case "$cmd" in
-  up)      init; compose up -d --build --wait --remove-orphans "$@" ;;
+  up)      init; require_git_fsck warn; compose up -d --build --wait --remove-orphans "$@" ;;
   shell)   running || { init; compose up -d --build --wait --remove-orphans; }
            compose exec -u agent -w /workspace sandbox tmux new -A -s main ;;
   exec)    compose exec -u agent -w /workspace sandbox "$@" ;;
@@ -1191,14 +1861,18 @@ case "$cmd" in
              --user "$USER_UID:$USER_GID" -e HOME=/tmp --entrypoint mitmweb "$MITM_IMAGE" \
               --web-host 0.0.0.0 --no-web-open-browser -n -r /logs/flows.mitm ;;
   status)  compose ps; echo; echo "egress mode: $(current_mode)"
-           echo "credential pins: $(pin_count), login window $(window_state)" ;;
+           echo "credential pins: $(pin_count), login window $(window_state)"
+           if [[ -n "${SANDBOX_GIT_GUARD:-}" ]]; then echo "shell git guard: on (git refuses to run in $SANDBOX_DIR)"
+           else echo "shell git guard: off in this shell (eval \"\$(sandbox shell-init)\" in ~/.zshrc; see sandbox help)"; fi ;;
+  shell-init) shell_init "$@" ;;
   login)   login_window "$@" ;;
   pins)    pins_cmd "$@" ;;
   mode)
     if [[ -z "${1:-}" ]]; then echo "egress mode: $(current_mode)"; exit 0; fi
     case "$1" in
-      strict|log) set_mode "$1" ;;
-      *) echo "usage: sandbox mode [strict|log]" >&2; exit 1 ;;
+      strict) [[ $# -eq 1 ]] || die "usage: sandbox mode strict"; set_mode strict ;;
+      log) [[ $# -le 2 ]] || die "usage: sandbox mode log [30m|2h|1d|forever]"; set_mode log "${2:-}" ;;
+      *) echo "usage: sandbox mode [strict | log [DURATION]]" >&2; exit 1 ;;
     esac ;;
   policy-check)    policy_py_files --check ;;
   policy-test)     policy_py_files --test "${1:?METHOD}" "${2:?URL}" || true ;;
@@ -1217,6 +1891,7 @@ case "$cmd" in
   in)      repo_in "$@" ;;
   out)     repo_out "$@" ;;
   git-push) git_push "$@" ;;
+  out-pipeline) out_pipeline "$@" ;;
   push)    die "'sandbox push' was removed: host git must not run inside an agent-controlled repo.
 Use: sandbox out REPO CLONE, then sandbox git-push CLONE BRANCH (pushes from your host clone)" ;;
   help|-h|--help) usage ;;

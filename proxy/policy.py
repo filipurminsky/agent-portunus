@@ -22,21 +22,30 @@ affects rules in the same file.
 CLI:
     python3 policy.py --check FILE [FILE...]
     python3 policy.py --test FILE [FILE...] METHOD URL
-    python3 policy.py --mode FILE     effective mode of a policy/mode file: prints "log" or
+    python3 policy.py --mode FILE [ENDED]
+                                      effective mode of a policy/mode file (with its sibling
+                                      mode-until): prints "log<TAB>ends in N min" (or "no end"),
                                       "strict", or "strict<TAB>reason" when it fell back to
                                       strict (missing, unreadable, invalid UTF-8, empty,
-                                      unrecognized value). Always exits 0.
+                                      unrecognized value, log mode expired or without a valid
+                                      expiry, or ended from the sandbox: ENDED is
+                                      state/mode-ended). Always exits 0.
 """
 from __future__ import annotations
 
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit
 
 VALID_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 MODES = ("log", "strict")
+# Log mode ends on its own: policy/mode-until holds the epoch second it ends ("never": no
+# end, an explicit choice). Missing, malformed, past, or more than UNTIL_MAX ahead -> strict.
+UNTIL_NAME = "mode-until"
+UNTIL_MAX = 7 * 86400
 
 _HOST_RE = re.compile(r"(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
 _GROUP_RE = re.compile(r"\[([A-Za-z0-9_.-]+)\](?:\s+(on|off))?")
@@ -211,16 +220,73 @@ class _Watched:
             return key, None, f"{self.path}: invalid UTF-8 at byte {e.start}"
 
 
-def read_mode(path: str) -> tuple[str, str | None]:
+ENDED_REASON = "log mode ended from the sandbox"
+
+
+def _ended(mode: str, reason: str | None, until_text: str | None,
+           ended: tuple[str | None, ...]) -> tuple[str, str | None]:
+    """The sandbox may end log mode early (never start it): state/mode-ended holds a copy of
+    mode-until as it was then. While it still matches, log mode is over; a new `sandbox mode
+    log` writes a new end, so it no longer matches. Only ever turns log into strict."""
+    if mode == "log" and until_text is not None and until_text in ended:
+        return "strict", ENDED_REASON
+    return mode, reason
+
+
+def read_mode(path: str, now: float | None = None,
+              ended_path: str | None = None) -> tuple[str, str | None]:
     """The single parser for policy/mode, used by the proxy and (via --mode) the host.
 
     Returns (mode, reason). reason is None when the file says exactly "log" or "strict",
     optionally followed by one newline (what `sandbox mode` writes); anything else, including
     other case or extra whitespace, means "strict" and reason says why: missing, unreadable,
-    invalid UTF-8, empty, or unrecognized value. Fail closed: only canonical "log" opens egress.
+    invalid UTF-8, empty, or unrecognized value. Fail closed: only canonical "log" opens egress,
+    and only until the time in the sibling mode-until file (see _expire).
     """
     _, text, err = _Watched(path)._read()
-    return _mode_from(text, err)
+    _, utext, uerr = _Watched(until_path(path))._read()
+    etext = _Watched(ended_path)._read()[1] if ended_path else None
+    return _ended(*_expire(*_mode_from(text, err), _until_from(utext, uerr), now), utext, (etext,))
+
+
+def until_path(mode_path: str) -> str:
+    return os.path.join(os.path.dirname(mode_path), UNTIL_NAME)
+
+
+def _until_from(text: str | None, err: str | None) -> tuple[int | str | None, str | None]:
+    """policy/mode-until: digits (epoch s) or "never", one trailing newline allowed. Returns
+    (value, None), or (None, reason)."""
+    if text is None:
+        return None, err or "unreadable"
+    value = text[:-1] if text.endswith("\n") else text
+    if value == "never":
+        return "never", None
+    if re.fullmatch(r"[0-9]{1,12}", value):
+        return int(value), None
+    return None, f"{UNTIL_NAME}: unrecognized value {_ascii(value)}"
+
+
+def _expire(mode: str, reason: str | None, until: tuple[int | str | None, str | None],
+            now: float | None = None) -> tuple[str, str | None]:
+    """Log mode holds only while mode-until is valid and in the future (at most UNTIL_MAX
+    ahead, so a wrong clock or a typo can't make it practically permanent)."""
+    if mode != "log":
+        return mode, reason
+    value, why = until
+    if value == "never":
+        return "log", None
+    if value is None:
+        return "strict", f"log mode without a valid end ({why})"
+    now = time.time() if now is None else now
+    if now >= value:
+        return "strict", f"log mode ended at {_utc(value)}"
+    if value > now + UNTIL_MAX:
+        return "strict", f"log mode end {_utc(value)} is more than {UNTIL_MAX // 86400} days ahead"
+    return "log", None
+
+
+def _utc(epoch: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(epoch))
 
 
 def _mode_from(text: str | None, err: str | None) -> tuple[str, str | None]:
@@ -242,26 +308,80 @@ def _ascii(s: str, limit: int = 40) -> str:
 
 class ModeFile(_Watched):
     """Live view of policy/mode. Fails closed: the result is "log" only while the file
-    exists, is readable, is valid UTF-8, and says "log". Missing, unreadable, invalid
-    UTF-8, empty, or any other value -> "strict" (with the reason in .reason).
+    exists, is readable, is valid UTF-8, and says "log", and the sibling mode-until says a
+    time that hasn't passed (or "never"). Missing, unreadable, invalid UTF-8, empty, or any
+    other value -> "strict" (with the reason in .reason).
 
     A failed read is never cached, so the next get() tries again and recovers as soon as
-    the file is fixed, even if the fix doesn't change the fingerprint.
+    the file is fixed, even if the fix doesn't change the fingerprint. The end time is
+    compared with the clock on every get(), so log mode ends without any file changing.
     """
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, ended_path: str | None = None):
         super().__init__(path)
+        self.until_file = _Watched(until_path(path))
+        self.ended_file = _Watched(ended_path) if ended_path else None
+        self._until_text: str | None = None
+        self._ended_text: str | None = None
+        self._ended_mem: str | None = None   # end_log() whose marker couldn't be written
         self.mode = "strict"
         self.reason: str | None = "not read yet"
+        self._raw: tuple[str, str | None] = ("strict", "not read yet")
+        self._until: tuple[int | str | None, str | None] = (None, "not read yet")
 
-    def get(self) -> str:
-        if self._current_key() == self._key:
-            return self.mode
-        key, text, err = self._read()
-        self.mode, self.reason = _mode_from(text, err)
-        # Cache only a successful read (a missing file is a stable, known state too).
-        self._key = key if (text is not None or key == self._MISSING) else object()
+    def get(self, now: float | None = None) -> str:
+        if self._current_key() != self._key:
+            key, text, err = self._read()
+            self._raw = _mode_from(text, err)
+            # Cache only a successful read (a missing file is a stable, known state too).
+            self._key = key if (text is not None or key == self._MISSING) else object()
+        u = self.until_file
+        if u._current_key() != u._key:
+            key, text, err = u._read()
+            self._until = _until_from(text, err)
+            self._until_text = text
+            self._ended_mem = None   # mode-until rewritten: a new `sandbox mode log`
+            u._key = key if (text is not None or key == u._MISSING) else object()
+        e = self.ended_file
+        if e is not None and e._current_key() != e._key:
+            key, text, _ = e._read()
+            self._ended_text = text
+            e._key = key if (text is not None or key == e._MISSING) else object()
+        self.mode, self.reason = _ended(*_expire(*self._raw, self._until, now), self._until_text,
+                                        (self._ended_text, self._ended_mem))
         return self.mode
+
+    def end_log(self, now: float | None = None) -> tuple[bool, str | None]:
+        """Called for the sandbox: end the current log mode (no-op when strict). Writes the
+        marker atomically; if that fails, holds it in memory (until the proxy restarts).
+        Returns (changed, error)."""
+        if self.get(now) != "log":
+            return False, None
+        text = self._until_text
+        err = None if self.ended_file is not None else "nowhere to save it"
+        if self.ended_file is not None:
+            tmp = self.ended_file.path + ".tmp"
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(text or "")
+                os.replace(tmp, self.ended_file.path)
+            except OSError as ex:
+                err = f"{self.ended_file.path}: {ex}"
+        if err:
+            self._ended_mem = text
+        self.get(now)
+        return True, err
+
+    def describe(self, now: float | None = None) -> str:
+        """"strict", "log, ends in N min" or "log, no end" (what the mode endpoint says)."""
+        if self.get(now) != "log":
+            return "strict"
+        value = self._until[0]
+        if value == "never":
+            return "log, no end"
+        now = time.time() if now is None else now
+        return f"log, ends in {max(1, round((int(value or 0) - now) / 60))} min"
 
 
 class PolicyFile(_Watched):
@@ -369,8 +489,12 @@ def _cli(argv: list[str]) -> int:
         ok, reason = Policy(rules, groups).check(u.hostname or "", argv[2], path)
         print(f"{'ALLOW' if ok else 'DENY '} {reason}")
         return 0 if ok else 2
-    if len(argv) == 2 and argv[0] == "--mode":
-        mode, reason = read_mode(argv[1])
+    if len(argv) in (2, 3) and argv[0] == "--mode":
+        mode, reason = read_mode(argv[1], ended_path=argv[2] if len(argv) == 3 else None)
+        if mode == "log":
+            until, _ = _until_from(*_Watched(until_path(argv[1]))._read()[1:])
+            reason = "no end" if until == "never" else (
+                f"ends in {max(1, round((int(until or 0) - time.time()) / 60))} min" if until else None)
         print(mode if reason is None else f"{mode}\t{reason}")
         return 0
     print(__doc__.split("CLI:", 1)[1].strip())

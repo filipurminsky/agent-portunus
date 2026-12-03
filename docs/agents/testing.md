@@ -5,7 +5,7 @@
 ```sh
 python3 proxy/test_policy.py          # policy engine + shipped-policy expectations
 bash -n bin/sandbox                   # wrapper syntax
-shellcheck -S warning bin/sandbox bin/selftest.sh sandbox/entrypoint.sh sandbox/sync-dotfiles
+shellcheck -S warning bin/sandbox bin/selftest.sh sandbox/entrypoint.sh sandbox/sync-dotfiles sandbox/push-help
 python3 proxy/policy.py --check policy/strict.policy   # no Docker at all
 # These two run the proxy's Python in a container: they need a Docker daemon (Colima: VM up)
 bin/sandbox policy-check              # validate strict.policy + local.policy (rules per group, errors)
@@ -15,12 +15,16 @@ bin/sandbox policy-test POST https://github.com/o/r/git-receive-pack   # expect 
 ## With the stack running (`bin/sandbox up`)
 
 `selftest` includes the repo round trip (`st_repos`: in / check / out / git-push, host_clone
-refusals, planted hooks must never run on the host). It runs the real `bin/sandbox` as a child
-process; keep new `in` / `out` / `git-push` / `export` behavior covered there.
+refusals, planted hooks must never run on the host) and `st_repos_refs` (agent-chosen branch
+names that shadow remote branches or differ only in case, the default branch, full-refname
+previews, risky-file list, fsck refusals, bundle cap, incremental `in` / `out`, git-push name
+refusals, sanitized container output). It runs the
+real `bin/sandbox` as a child process; keep new `in` / `out` / `git-push` / `export` behavior
+covered there.
 
 ```sh
 bin/sandbox selftest                  # end-to-end invariant checks, current mode only
-bin/sandbox selftest --modes          # + log mode, corrupt mode file (switches modes briefly)
+bin/sandbox selftest --modes          # + log mode, ended log mode, corrupt mode file (switches modes briefly)
 bin/sandbox policy-selftest           # same tests inside the proxy container
 bin/sandbox mode log
 bin/sandbox exec curl -sI https://example.com            # log mode: works, logged

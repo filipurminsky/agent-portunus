@@ -46,8 +46,10 @@ _sandbox() {
     'out:bring sandbox commits out into a host clone'
     'export:bundle a sandbox repo into bundles/'
     'git-push:push a branch brought out from the sandbox'
+    'out-pipeline:out, then git-push the branches that came out'
     'check:scan a sandbox repo for hooks and config'
     'mode:show or switch the egress mode'
+    'shell-init:shell code that stops git under the sandbox dir'
     'policy-check:validate the policy files'
     'policy-test:what strict mode does with one request'
     'policy-report:what was or would be blocked'
@@ -77,6 +79,13 @@ _sandbox() {
         _alternative 'opts:option:(--all --lazygit)' 'repos:sandbox repo:_sandbox_repos' 'clones:host clone:_files -/'
       elif (( $#args == 1 )) && ! _sandbox_is_clone $args[1]; then _files -/
       else _message 'ref'; fi ;;
+    out-pipeline)
+      args=(${args:#-a}); args=(${args:#--all}); args=(${args:#-y}); args=(${args:#--yes})
+      args=(${args:#-f}); args=(${args:#--force}); args=(${args:#--allow-leaks})
+      if (( $#args == 0 )); then
+        _alternative 'opts:option:(--all -y -f --allow-leaks)' 'repos:sandbox repo:_sandbox_repos' 'clones:host clone:_files -/'
+      elif (( $#args == 1 )) && ! _sandbox_is_clone $args[1]; then _files -/
+      else _message 'branch'; fi ;;
     git-push)
       args=(${args:#-y}); args=(${args:#--yes}); args=(${args:#-f}); args=(${args:#--force})
       if (( $#args == 0 )); then
@@ -84,7 +93,9 @@ _sandbox() {
       elif _sandbox_is_clone $args[1]; then _sandbox_imported ${~args[1]}
       else _sandbox_imported; fi ;;
     export|check) (( CURRENT == 3 )) && _sandbox_repos ;;
-    mode) (( CURRENT == 3 )) && _values 'mode' strict log ;;
+    mode) if (( CURRENT == 3 )); then _values 'mode' strict log
+          elif [[ $words[3] == log ]] && (( CURRENT == 4 )); then _values 'duration' 30m 1h 2h 1d forever; fi ;;
+    shell-init) (( CURRENT == 3 )) && _values 'shell' zsh bash ;;
     selftest) (( CURRENT == 3 )) && _values 'option' --modes ;;
     vm) (( CURRENT == 3 )) && _values 'vm command' start stop status delete ;;
     up) _values -w 'service' proxy sandbox docker ;;

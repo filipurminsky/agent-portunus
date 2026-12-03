@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -339,3 +340,37 @@ class PinStore:
 
     def __len__(self) -> int:
         return len(self.pins)
+
+
+# Token alphabets: base64url (Anthropic / OpenAI keys and tokens), JWTs and base64 (with
+# dots, slashes, plus), and the same with "=" padding. Each maximal run is a candidate, so a
+# token is found whatever surrounds it (quotes, "key=", "Bearer ").
+_CANDIDATE_RES = tuple(re.compile(r"[%s]{%d,}" % (chars, MIN_LEN)) for chars in
+                       ("A-Za-z0-9_-", "A-Za-z0-9._~+/-", "A-Za-z0-9._~+/=-"))
+
+
+def find_pinned(text: str, hashes) -> list[str]:
+    """Digests of pinned credentials that occur verbatim in text (e.g. a diff about to be
+    pushed). Finds plain copies only: an encoded or split token is not found."""
+    found: list[str] = []
+    for rx in _CANDIDATE_RES:
+        for m in rx.finditer(text):
+            d = digest(m.group(0))
+            if d in hashes and d not in found:
+                found.append(d)
+    return found
+
+
+def find_pinned_cli(pins_path: str) -> int:
+    """stdin: text. Prints the first 12 hex digits of each pinned credential found, one per
+    line; "error<TAB>reason" (exit 2) when the pin store can't be read."""
+    try:
+        with open(pins_path, encoding="utf-8") as f:
+            hashes = set(json.load(f).get("pins", {}))
+    except (OSError, ValueError, AttributeError) as e:
+        print(f"error\t{type(e).__name__}")
+        return 2
+    text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+    for d in find_pinned(text, hashes):
+        print(d[:12])
+    return 0

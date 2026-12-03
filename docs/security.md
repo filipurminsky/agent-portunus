@@ -41,22 +41,79 @@
 - If `/Library/Application Support/ClaudeCode/managed-settings.json` exists on the host
   (company policy), it is mounted into the sandbox so the same Claude Code policy applies.
 
+### Why bundles, not a shared repository
+
+A bare "exchange" repository that both sides use looks simpler, but host git would then run
+in a directory the agent can write:
+
+- `git push` into it runs `git receive-pack` there, as you. That runs the repository's own
+  hooks (`pre-receive`, `update`, `post-receive`, `reference-transaction`, ...) and config.
+- Host-side `git -c core.hooksPath=/dev/null` doesn't help: git doesn't pass `-c` options
+  (or `GIT_CONFIG_*`) to the process it starts on the other side of a local-path push or
+  fetch.
+- Even with hooks off, config such as `core.alternateRefsCommand`,
+  `receive.denyCurrentBranch=updateInstead` with filters or `core.fsmonitor`, and auto-gc can
+  run commands. Read-only `config` and
+  `hooks/` don't help either: `commondir`, alternates and includes point git elsewhere.
+- Fetching from it is safer, because `upload-pack` avoids most of that, but git's own
+  SECURITY section warns that its attack surface "is large" and recommends serving untrusted
+  repositories as another user.
+- Git's `safe.directory` check doesn't help: the agent runs with your UID, so its files are
+  yours.
+
+So the agent's git produces a bundle inside the container, as the agent user, and host git only
+reads that stream into a clone you own, with fsck on: the same position as fetching from an
+untrusted server. Nothing the agent writes is ever a repository that host git opens.
+Transfers are incremental within that model: `out` tells the container which commits the
+clone has (ids of its remote-tracking refs), and `in` asks the sandbox repo which ones it has.
+Either way only commit ids cross, and what the agent answers can only make its own transfer
+bigger or fail, never change what host git runs or where.
+
 ## Egress modes
 
 ```sh
 sandbox mode                 # show
-sandbox mode log             # switch live: no restart, tmux/agent sessions keep running
+sandbox mode log             # switch live for 1 hour: no restart, sessions keep running
+sandbox mode log 30m         # or 2h, 1d (at most 7d), forever (until `sandbox mode strict`)
 sandbox mode strict
 ```
 
 `policy/mode` must say exactly `log` (lowercase, optionally one trailing newline) for log
-mode. Missing, empty, unreadable or anything else (`LOG`, ` log `) means strict, and `sandbox mode` reads it with the proxy's own parser. Switching to strict
+mode. Missing, empty, unreadable or anything else (`LOG`, ` log `) means strict, and `sandbox
+mode` reads it with the proxy's own parser. Log mode also ends by itself: `policy/mode-until`
+holds the time (`sandbox mode log` writes it; `SANDBOX_LOG_MODE_FOR` changes the default 1
+hour), and the proxy compares it with its clock on every request, so egress goes back to
+strict without anything having to run on your Mac. A missing, malformed or past time, or one
+more than 7 days ahead, means strict. `sandbox mode` shows the time left. The proxy's clock
+is the Docker VM's: `sandbox mode log` warns if it is more than 2 minutes off. Switching to strict
 also applies to connections that are already open: WebSocket messages are re-checked and
 dropped, raw TCP tunnels stop carrying data.
 
 - **`log`**: any public host is allowed and everything is logged. Each request is also
   checked against the strict policy and tagged `"verdict":"would-deny"`, so log mode is a
   dry run. Before switching, run `sandbox policy-report` to see what strict mode would break.
+  What strict mode would refuse is still size-limited, so log mode can't carry a bulk upload:
+  at most 1 MiB per request or connection (body, URL and headers; WebSocket and raw TCP data
+  per connection), and 16 MiB in total per rolling hour, across all hosts. Over either, the
+  proxy answers 403 or cuts the connection, with the reason in the log.
+  `SANDBOX_LOG_UPLOAD_MAX_KB` / `SANDBOX_LOG_UPLOAD_HOUR_MB` change them (then `sandbox up
+  proxy`). Traffic strict mode allows (model APIs with your pinned credentials, registries)
+  never counts.
+
+The agent can ask the proxy for the mode (`curl http://sandbox-mode.invalid/`: `strict`, or
+`log, ends in N min`); its instructions tell it to end every reply with a warning while log
+mode is on. That tells it nothing it couldn't find out by trying a host.
+
+The agent can also **end** log mode early (`curl -X POST http://sandbox-mode.invalid/strict`),
+and is told to once the work that needed it is done. It can never start log mode:
+- The proxy answers that address itself, and the only change it accepts there is "strict":
+  any other method or path gets a 403, logged as `blocked` (it shows in `sandbox denied`).
+- The proxy can't write the mode at all: `policy/` is mounted read-only in it and isn't in
+  the sandbox. "Ended" goes to `state/mode-ended` instead (the proxy-only state directory),
+  as a copy of `policy/mode-until`. While the copy matches, log mode counts as over. It can
+  only turn log into strict, never the reverse, and the next `sandbox mode log` writes a new
+  end (and removes the file), so it starts a fresh log mode.
+- `sandbox mode` then shows `strict (log mode ended from the sandbox)`.
 - **`strict`**: only the **host + HTTP method + URL path** combinations in
   [`policy/strict.policy`](../policy/strict.policy) are allowed. Everything else gets a 403 with
   the reason, or is refused at connect time if the host isn't listed. Only HTTPS on port 443
@@ -200,9 +257,13 @@ cert), and all three are gitignored. The proxy rotates the log at 100 MB and kee
 ## Caveats
 
 1. **Host git is the escape hatch.** Don't run host git, or open host IDEs that run
-   git/tasks automatically, inside `$SANDBOX_DIR`; use `sandbox in` and `sandbox out`. `sandbox check` is
+   git/tasks automatically, inside `$SANDBOX_DIR`; use `sandbox in` and `sandbox out`. A shell
+   prompt that shows git status runs git as soon as you `cd` there (a shell guard that makes
+   git refuse to run there is in [workflows.md](workflows.md)). `sandbox check` is
    advisory: the agent can change the repo right after it runs. Review imported commits,
-   including CI config, before pushing.
+   including CI config, before pushing: pushing runs the branch's CI with your repository's
+   secrets, and checking it out or building it runs its hooks, build scripts and editor or
+   agent config on your Mac. `out` and `git-push` list such files, as a pointer, not a review.
 2. Anything inside the sandbox is readable by the agent, including the Claude/Codex tokens in
    the volumes. Company and personal logins share one sandbox. If you need them separated, run
    a second copy of this checkout with its own `COMPOSE_PROJECT_NAME` and `SANDBOX_DIR`, e.g.

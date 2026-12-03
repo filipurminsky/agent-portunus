@@ -20,7 +20,9 @@ and form bodies, and URL-valued headers (Location, Referer) become "<redacted le
 Modes (read live from $POLICY_DIR/mode, written by `sandbox mode ...`; parsed by
 policy.read_mode, the same parser behind `policy.py --mode`):
   log     any public host allowed; each request is annotated with the strict verdict
-          ("would-deny") so log mode doubles as a dry run. Only an exact "log" means log.
+          ("would-deny") so log mode doubles as a dry run. Only an exact "log" means log,
+          and only until the time in $POLICY_DIR/mode-until (or "never"); after that, or
+          if that file is missing or invalid, strict, without any file changing.
   strict  only host + method + path combinations listed in strict.policy. Also the
           fallback when the mode file is missing, unreadable, not UTF-8, empty, or unknown.
 
@@ -65,6 +67,7 @@ import apiguard  # noqa: E402
 import pins as pinmod  # noqa: E402
 import policy as pol  # noqa: E402
 import redact  # noqa: E402
+import uploads  # noqa: E402
 
 LOG_PATH = os.environ.get("AUDIT_LOG", "/logs/http-audit.jsonl")
 MAX_BODY = int(os.environ.get("AUDIT_MAX_BODY", "65536"))
@@ -136,7 +139,9 @@ def _policy_file(name: str, optional: bool) -> pol.PolicyFile:
                           optional=optional, source=name)
 
 
-MODE = pol.ModeFile(os.path.join(POLICY_DIR, "mode"))
+# state/mode-ended: where the sandbox's "end log mode" is kept (proxy-only mount; /policy
+# stays read-only). See policy._ended.
+MODE = pol.ModeFile(os.path.join(POLICY_DIR, "mode"), os.path.join(STATE_DIR, "mode-ended"))
 # Shipped allowlist + the user's own (gitignored) additions; rules are a union.
 POLICY = pol.PolicySet([_policy_file("strict.policy", False), _policy_file("local.policy", True)])
 
@@ -147,6 +152,43 @@ def _pins_error(msg: str) -> None:
 
 PINS = pinmod.PinStore(os.path.join(STATE_DIR, "pins.json"), on_error=_pins_error)
 WINDOW = pinmod.LoginWindow(os.path.join(POLICY_DIR, "pin-window"))
+# Log mode: limits on what goes to destinations strict mode would refuse (uploads.py).
+UPLOADS = uploads.UploadLimit.from_env()
+# http://sandbox-mode.invalid/ (through the proxy): the proxy itself answers with the egress
+# mode, so the agent can say so when log mode is on (sandbox/agent-instructions.md). Nothing it
+# couldn't find out by trying a host; .invalid never resolves, so no one else can answer.
+# POST /strict ends log mode early. Nothing there can turn log mode on: that stays on the host.
+MODE_HOST = "sandbox-mode.invalid"
+
+
+def _mode_endpoint(flow: http.HTTPFlow) -> None:
+    req = flow.request
+    path = req.path.split("?", 1)[0]
+    status = 200
+    if req.method in ("GET", "HEAD") and path == "/":
+        flow.metadata["audit_skip"] = True
+        text = MODE.describe()
+    elif req.method == "POST" and path == "/strict":
+        changed, err = MODE.end_log()
+        text = "strict" + (" (log mode ended)" if changed and not err else "")
+        if err:
+            text += " (not saved, holds until the proxy restarts)"
+            _write({"ts": _ts(), "type": "addon_error", "hook": "mode_endpoint", "error": err})
+        if changed:
+            _write({"ts": _ts(), "type": "mode", "event": "ended-from-sandbox", "mode": "strict"})
+        else:
+            flow.metadata["audit_skip"] = True
+    else:
+        status = 403
+        text = 'blocked by sandbox: only "strict" can be set from the sandbox (POST /strict); log mode is switched on the host'
+        _write({"ts": _ts(), "type": "blocked", "host": MODE_HOST, "method": req.method,
+                "path": path[:120], "reason": "mode endpoint: only POST /strict is allowed",
+                "mode": MODE.get()})
+        flow.metadata["audit_skip"] = True
+    flow.response = http.Response.make(
+        status, f"{text}\n".encode(),
+        {"content-type": "text/plain; charset=utf-8", "cache-control": "no-store",
+         **({"x-sandbox-policy": "deny"} if status == 403 else {})})
 
 
 def _headers(h) -> dict:
@@ -242,6 +284,12 @@ def _host_port(flow) -> tuple[str, int | None]:
     host = flow.server_conn.sni or _TARGET.get(flow.server_conn.id) \
         or (flow.server_conn.address or ("?",))[0]
     return host, (flow.server_conn.address or (None, None))[1]
+
+
+def _upload_size(req) -> int:
+    """Client->server bytes of an HTTP request that can carry data: body, URL, headers."""
+    return (len(req.raw_content or b"") + len(req.url)
+            + sum(len(k) + len(v) for k, v in req.headers.fields))
 
 
 def _revoke(flow, hook: str) -> None:
@@ -452,6 +500,9 @@ class Audit:
             _PROBE_CLIENT.add(flow.client_conn.id)
         mode = MODE.get()
         host = _req_host(flow)
+        if host == MODE_HOST:
+            _mode_endpoint(flow)
+            return
         # Learning needs a verified provider identity in every mode: in log mode a fronted
         # request is still forwarded (would-deny), to a server the agent picked.
         if pinmod.is_pinned_host(host) and flow.request.scheme == "https" \
@@ -467,7 +518,16 @@ class Audit:
                 {"content-type": "text/plain; charset=utf-8", "x-sandbox-policy": "deny"},
             )
         else:
-            flow.metadata["policy"] = {"mode": mode, "verdict": "would-deny", "reason": reason}
+            # Log mode forwards it, within the upload limits (uploads.py).
+            up_ok, up_reason = UPLOADS.allow(None, _upload_size(flow.request))
+            if up_ok:
+                flow.metadata["policy"] = {"mode": mode, "verdict": "would-deny", "reason": reason}
+            else:
+                flow.metadata["policy"] = {"mode": mode, "verdict": "deny", "reason": up_reason}
+                flow.response = http.Response.make(
+                    403, f"blocked by sandbox: {up_reason}\n".encode(),
+                    {"content-type": "text/plain; charset=utf-8", "x-sandbox-policy": "deny"},
+                )
 
     @_fail_closed
     def responseheaders(self, flow: http.HTTPFlow) -> None:
@@ -567,6 +627,13 @@ class Audit:
                     policy = {"mode": mode, "verdict": "deny", "reason": f"model API guard: {g_reason}"}
                 else:
                     policy = {"mode": mode, "verdict": "would-deny", "reason": f"model API guard: {g_reason}"}
+        # Log mode: what the client sends on a socket strict mode would refuse counts against
+        # the upload limits, the whole connection together.
+        if msg.from_client and policy.get("verdict") == "would-deny":
+            up_ok, up_reason = UPLOADS.allow(flow.id, len(msg.content or b""))
+            if not up_ok:
+                _revoke(flow, "websocket_message")
+                policy = {"mode": mode, "verdict": "deny", "reason": up_reason}
         rec = {"ts": _ts(msg.timestamp), "type": "websocket"}
         _url(rec, flow.request.pretty_url)
         rec.update({
@@ -582,6 +649,7 @@ class Audit:
     @_fail_closed
     def websocket_end(self, flow: http.HTTPFlow) -> None:
         _REVOKED.discard(flow.id)
+        UPLOADS.end(flow.id)
 
     # Raw TCP (non-HTTP traffic tunnelled through CONNECT).
     @_fail_closed
@@ -610,10 +678,22 @@ class Audit:
             _write({"ts": _ts(), "type": "tcp", "event": "revoked", "host": host, "port": port,
                     "mode": mode, "policy": {"mode": mode, "verdict": "deny",
                                              "reason": "raw TCP is not allowed in strict mode"}})
+            return
+        # Log mode: raw TCP is always something strict mode refuses, so the client's data
+        # counts against the upload limits, the whole tunnel together.
+        msg = flow.messages[-1] if flow.messages else None
+        if msg is not None and msg.from_client:
+            up_ok, up_reason = UPLOADS.allow(flow.id, len(msg.content))
+            if not up_ok:
+                _revoke(flow, "tcp_message")
+                host, port = _host_port(flow)
+                _write({"ts": _ts(), "type": "tcp", "event": "revoked", "host": host, "port": port,
+                        "mode": mode, "policy": {"mode": mode, "verdict": "deny", "reason": up_reason}})
 
     @_fail_closed
     def tcp_end(self, flow: tcp.TCPFlow) -> None:
         _REVOKED.discard(flow.id)
+        UPLOADS.end(flow.id)
         # Sizes of what was actually relayed (revoked messages are emptied).
         up = sum(len(m.content) for m in flow.messages if m.from_client)
         down = sum(len(m.content) for m in flow.messages if not m.from_client)

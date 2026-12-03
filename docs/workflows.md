@@ -19,7 +19,26 @@ outside `~/sandbox`. Code moves between the two as git bundles, which are plain 
 
 Never run git, `gh`, or an IDE that runs git or tasks on its own (VS Code, JetBrains) on the host
 inside `~/sandbox`, and don't point host agents at it either: the agent controls those repos
-and can plant hooks or config that would run on your Mac.
+and can plant hooks or config that would run on your Mac. A shell prompt that shows git status
+(oh-my-zsh, starship, ...) counts too: `cd ~/sandbox/repo` alone runs git there, and with it
+the repo's `core.fsmonitor`. Look at agent files with a prompt that doesn't run git, or from
+inside the sandbox.
+
+Hiding the agent's `.git` from the Mac wouldn't fix this: the agent can create a `.git`
+directory anywhere in the workspace. What works is making git refuse to run there. Add this
+to `~/.zshrc`, after your prompt setup (bash: `~/.bashrc` and `shell-init bash`):
+
+```sh
+eval "$(sandbox shell-init)"     # git refuses to run anywhere under SANDBOX_DIR
+```
+
+Whenever the shell is in `SANDBOX_DIR` (also through a symlink), it points `GIT_DIR` nowhere,
+so git, and every git-based prompt or tool started from that shell, fails with "not a git
+repository" instead of reading the agent's config. `sandbox` itself ignores `GIT_DIR`, and
+`sandbox status` says whether the guard is on in the current shell. It doesn't cover apps started elsewhere (IDEs, Finder
+integrations). Also set `git config --global safe.bareRepository explicit`: then git never
+uses a bare repository it finds by walking up from the current directory, which the agent
+could otherwise plant anywhere.
 
 Inside the sandbox you can run `claude --dangerously-skip-permissions` or
 `codex --sandbox danger-full-access` if you want to rely on the container and proxy
@@ -35,7 +54,8 @@ git clone https://github.com/owner/repo.git /workspace/repo
 
 Private repo: clone on the host with your credentials, then `sandbox in` it. Host git runs
 only in your clone; the bundle is streamed into the container, and git inside the sandbox
-clones from it.
+clones from it. Later `sandbox in` runs send only the commits and refs the sandbox repo
+doesn't have yet (with REFs named, everything asked for).
 
 ```sh
 # host
@@ -100,18 +120,54 @@ sandbox, and start the next branch there from `origin/main`.
 
 ### What out and git-push do
 
-`out` runs `git bundle create` in the container, streams the bundle to `bundles/`,
-verifies it, and fetches it into `refs/remotes/sandbox/*` of a clone you own outside
-`$SANDBOX_DIR`. It runs fsck, with hooks, fsmonitor and remote transports disabled. It shows
-the new commits and prints the `review:` and `push:` commands. It never pushes.
+`out` runs `git bundle create` in the container, streams the bundle to `bundles/` (at most
+`SANDBOX_BUNDLE_MAX_MB`, default 2048 MiB), verifies it, and fetches the branches you asked
+for into `refs/remotes/sandbox/*` of a clone you own outside `$SANDBOX_DIR`; any other branch
+in the bundle is ignored. The bundle holds only the commits the clone lacks: its
+prerequisites are commits of the clone's remote-tracking refs, so a saved `out` bundle can
+be fetched again only into that clone (or one that has them). A branch whose commit the clone
+already has needs no bundle at all. `sandbox export` still writes a self-contained bundle.
+It runs fsck, with hooks, fsmonitor and remote transports disabled.
+It shows the new commits, then lists the changed files that can run code on your Mac or in
+CI once the branch is checked out, built, opened or pushed: CI config, `.gitmodules`,
+`.gitattributes`, `.lfsconfig`, `.envrc`, editor and coding-agent config (`.vscode/`,
+`.claude/`, `CLAUDE.md`, ...), hook managers, build and package files, symlinks, submodules,
+new executables. The list points you to them; it isn't a review. It prints the `review:` and
+`push:` commands, with full ref names. It never pushes.
+
+Commits made in the sandbox use the identity of the host clone the repo came from: `sandbox
+in` copies `user.name` and `user.email` as git resolves them in that clone (your global
+config, `includeIf` rules, the clone's own config) into the sandbox repo, so work and
+personal repos commit under the right address. Repos cloned inside the sandbox use your
+global identity. Before importing, `out` checks once per git
+version that your git refuses a bundle with malformed objects, and stops if it doesn't
+(`sandbox up` warns).
 
 Each branch brought out also becomes a local branch of the same name: created if missing,
 fast-forwarded if behind. Only refs move, never files: a branch checked out in any worktree is
-left alone, and so is one that has diverged.
+left alone, and so is one that has diverged. Never moved or created either:
 
-`sandbox git-push [-y] [CLONE] [BRANCH...]` pushes `sandbox/BRANCH` to the branch's remote
-(else `origin`) as `BRANCH`, after showing the commits and diffstat and asking (`-y` skips the
-question). It is a plain push from your clone, with your credentials and hooks; a
+- the default branch (`main`, `master`, the remote's `HEAD`): `out` prints the
+  `git fetch . refs/remotes/sandbox/main:refs/heads/main` to run after review;
+- a branch whose name would shadow something: the agent picks the names, and git resolves a
+  local branch `origin/main` before the remote's `origin/main`. So no local branch starting
+  with a remote's name or `sandbox/`, named like a tag, `HEAD` or a commit id, or equal to
+  another branch but for case (on macOS `KEEP` and `keep` are one file). They stay in
+  `refs/remotes/sandbox/` only.
+
+`sandbox git-push [-y] [--allow-leaks] [CLONE] [BRANCH...]` pushes `sandbox/BRANCH` to the
+branch's remote (else `origin`) as `BRANCH`, after showing the commits, the diffstat and the
+files that can run code (as `out` does), and asking (`-y` skips the question). It scans every commit being
+pushed, and the commit messages, for secrets: a plain copy of one of the sandbox's own AI
+credentials (the hashes the proxy pinned) always stops the push; a gitleaks finding (if
+gitleaks is installed: `brew install gitleaks`) stops it unless you add `--allow-leaks`.
+gitleaks runs with its default rules, ignoring `gitleaks:allow` comments and any
+`.gitleaks.toml` or `.gitleaksignore` in the branch, since the agent wrote those too. Both
+catch careless leaks, not an agent that encodes or splits a secret.
+
+It refuses a branch name that differs from one of the remote's branches only in case (on
+macOS and Windows both would be one file in everyone's clone), or that matches a tag, HEAD or
+a commit id. It is a plain push from your clone, with your credentials and hooks; a
 non-fast-forward is refused by the remote. With one `sandbox/*` branch, BRANCH is optional.
 
 `-f` force-pushes, e.g. after the agent rebased or amended a branch you already pushed. It
@@ -124,8 +180,8 @@ out once `in` or `out` has recorded it. From elsewhere: `sandbox out repo ~/git/
 `sandbox git-push ~/git/repo fu/DATA-123`. For specific branches name REPO too:
 `sandbox out repo main feature`. `sandbox out --all` brings out every branch that has commits
 not on the clone's remotes yet (handy when the agent worked on several branches, e.g. in
-worktrees); copies of `main` and leftover branches are skipped and listed. To verify and save a bundle without importing it, use
-`sandbox export repo [REF...]`. `sandbox check repo` scans for hooks and config, but the agent
+worktrees); copies of `main` and leftover branches are skipped and listed. To verify and
+save a self-contained bundle without importing it, use `sandbox export repo [REF...]`. `sandbox check repo` scans for hooks and config, but the agent
 can change them after the scan.
 
 ### Shell completion (zsh)

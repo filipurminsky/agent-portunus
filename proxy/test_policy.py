@@ -13,6 +13,7 @@ import policy as P  # noqa: E402
 import redact as R  # noqa: E402
 import pins as N  # noqa: E402
 import apiguard as G  # noqa: E402
+import uploads as U  # noqa: E402
 
 SAMPLE = """
 [github]
@@ -126,6 +127,8 @@ class ModeFileTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = os.path.join(self.tmp.name, "mode")
+        # These tests are about the mode file; log mode's end is LogEndTests'.
+        _write_atomic(os.path.join(self.tmp.name, "mode-until"), b"never\n")
         self.m = P.ModeFile(self.path)
 
     def tearDown(self):
@@ -195,7 +198,73 @@ class ModeFileTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             P._cli(["--mode", self.path])
-        self.assertEqual(out.getvalue(), "log\n")
+        self.assertEqual(out.getvalue(), "log\tno end\n")
+
+
+class LogEndTests(unittest.TestCase):
+    """policy/mode-until: log mode holds only until then; anything wrong with it -> strict."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "mode")
+        self.until = os.path.join(self.tmp.name, "mode-until")
+        _write_atomic(self.path, b"log\n")
+        self.m = P.ModeFile(self.path)
+        self.now = 1_800_000_000
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def check(self, until: bytes | None, expect: str, now: float | None = None):
+        if until is None:
+            if os.path.exists(self.until):
+                os.remove(self.until)
+        else:
+            _write_atomic(self.until, until)
+        now = self.now if now is None else now
+        self.assertEqual(self.m.get(now), expect, until)
+        self.assertEqual(P.read_mode(self.path, now)[0], expect, until)
+
+    def test_values(self):
+        n = self.now
+        for until, expect in ((None, "strict"), (b"", "strict"), (b"never\n", "log"), (b"never", "log"),
+                              (b"Never", "strict"), (f"{n + 60}\n".encode(), "log"),
+                              (f"{n + 60}".encode(), "log"), (f" {n + 60}".encode(), "strict"),
+                              (f"{n + 60}\n\n".encode(), "strict"), (f"{n + 60}.5".encode(), "strict"),
+                              (f"-{n}".encode(), "strict"), (f"{n}".encode(), "strict"),
+                              (f"{n - 1}".encode(), "strict"), (b"\xff1", "strict"),
+                              (f"{n + P.UNTIL_MAX}".encode(), "log"),
+                              (f"{n + P.UNTIL_MAX + 1}".encode(), "strict"),
+                              (b"9" * 13, "strict")):
+            self.check(until, expect)
+
+    def test_ends_without_a_file_change(self):
+        self.check(f"{self.now + 60}".encode(), "log")
+        self.assertEqual(self.m.get(self.now + 59), "log")
+        self.assertEqual(self.m.get(self.now + 60), "strict")
+        self.assertIn("ended", self.m.reason)
+
+    def test_strict_mode_ignores_it(self):
+        _write_atomic(self.path, b"strict\n")
+        self.check(b"never", "strict")
+
+    def test_unreadable_end_is_strict_then_recovers(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read anything")
+        self.check(b"never", "log")
+        os.chmod(self.until, 0)
+        self.assertEqual(self.m.get(self.now), "strict")
+        os.chmod(self.until, 0o644)
+        self.assertEqual(self.m.get(self.now), "log")
+
+    def test_cli(self):
+        import contextlib
+        import io
+        _write_atomic(self.until, f"{int(time.time()) + 1800}".encode())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            P._cli(["--mode", self.path])
+        self.assertRegex(out.getvalue(), r"^log\tends in (29|30) min\n$")
 
 
 class PolicyFileTests(unittest.TestCase):
@@ -481,6 +550,182 @@ class ShippedPolicyTests(unittest.TestCase):
 MINE = "sk-ant-oat01-" + "m" * 40
 THEIRS = "sk-ant-oat01-" + "t" * 40
 REFRESH = "sk-ant-ort01-" + "r" * 40
+
+
+@contextlib.contextmanager
+def _stdin(stream):
+    old = sys.stdin
+    sys.stdin = stream
+    try:
+        yield
+    finally:
+        sys.stdin = old
+
+
+class FindPinnedTests(unittest.TestCase):
+    """N.find_pinned: plain copies of pinned credentials in text (git-push's check)."""
+
+    TOK = "sk-ant-oat01-" + "Ab3_x-9" * 8
+    JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlX2hlcmVfMTIzNDU2"
+
+    def test_finds_in_any_surrounding(self):
+        hashes = {N.digest(self.TOK), N.digest(self.JWT)}
+        for text in (self.TOK, f'"{self.TOK}"', f"key={self.TOK}", f"Authorization: Bearer {self.TOK}\n",
+                     f"+  token: '{self.TOK}',", f"x{{{self.TOK}}}"):
+            self.assertEqual(N.find_pinned(text, hashes), [N.digest(self.TOK)], text)
+        self.assertEqual(N.find_pinned(f"jwt={self.JWT};", hashes), [N.digest(self.JWT)])
+
+    def test_not_found(self):
+        hashes = {N.digest(self.TOK)}
+        for text in ("", self.TOK[:-1], self.TOK + "Z", self.TOK.upper(), "unrelated " * 50):
+            self.assertEqual(N.find_pinned(text, hashes), [], text)
+
+    def test_cli(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "N.json")
+            with open(path, "w") as f:
+                json.dump({"version": 1, "pins": {N.digest(self.TOK): {}}}, f)
+            out = io.StringIO()
+            stdin = io.TextIOWrapper(io.BytesIO(f"a\n+{self.TOK}\n".encode()))
+            with contextlib.redirect_stdout(out), _stdin(stdin):
+                self.assertEqual(N.find_pinned_cli(path), 0)
+            self.assertEqual(out.getvalue(), N.digest(self.TOK)[:12] + "\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(N.find_pinned_cli(os.path.join(d, "missing.json")), 2)
+
+
+def _run_cli(argv):
+    import io
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        P._cli(argv)
+    return out.getvalue()
+
+
+class EndedFromSandboxTests(unittest.TestCase):
+    """state/mode-ended: the sandbox can end log mode (POST /strict), never start it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.path, self.until = os.path.join(d, "mode"), os.path.join(d, "mode-until")
+        self.ended = os.path.join(d, "state", "mode-ended")
+        os.mkdir(os.path.dirname(self.ended))
+        self.now = 1_800_000_000
+        _write_atomic(self.path, b"log\n")
+        _write_atomic(self.until, f"{self.now + 600}\n".encode())
+        self.m = P.ModeFile(self.path, self.ended)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def mode(self):
+        a = self.m.get(self.now)
+        self.assertEqual(P.read_mode(self.path, self.now, self.ended)[0], a)
+        return a
+
+    def test_end_log_then_new_log_session(self):
+        self.assertEqual(self.mode(), "log")
+        self.assertEqual(self.m.end_log(self.now), (True, None))
+        self.assertEqual(self.mode(), "strict")
+        self.assertEqual(self.m.reason, P.ENDED_REASON)
+        with open(self.ended) as f:
+            self.assertEqual(f.read(), f"{self.now + 600}\n")
+        self.assertEqual(os.stat(self.ended).st_mode & 0o777, 0o600)
+        self.assertEqual(P.ModeFile(self.path, self.ended).get(self.now), "strict")  # restart
+        _write_atomic(self.until, f"{self.now + 1200}\n".encode())   # sandbox mode log again
+        self.assertEqual(self.mode(), "log")
+
+    def test_never_ends_and_strict_stays_strict(self):
+        _write_atomic(self.until, b"never\n")
+        self.m.end_log(self.now)
+        self.assertEqual(self.mode(), "strict")
+        _write_atomic(self.path, b"strict\n")
+        self.assertEqual(self.m.end_log(self.now), (False, None))
+        self.assertEqual(self.mode(), "strict")
+
+    def test_marker_only_subtracts(self):
+        for content in (b"", b"garbage", b"\xff\xfe", f"{self.now + 600}\n".encode()):
+            _write_atomic(self.path, b"strict\n")
+            _write_atomic(self.ended, content)
+            self.assertEqual(self.mode(), "strict", content)
+        _write_atomic(self.path, b"log\n")
+        for content in (b"", b"garbage", b"\xff\xfe", b"never\n"):
+            _write_atomic(self.ended, content)
+            self.assertEqual(self.mode(), "log", content)   # doesn't match: no effect
+
+    def test_unwritable_marker_held_in_memory(self):
+        m = P.ModeFile(self.path, os.path.join(self.tmp.name, "missing-dir", "mode-ended"))
+        changed, err = m.end_log(self.now)
+        self.assertTrue(changed)
+        self.assertIsNotNone(err)
+        self.assertEqual(m.get(self.now), "strict")
+        _write_atomic(self.until, f"{self.now + 1200}\n".encode())
+        self.assertEqual(m.get(self.now), "log")
+
+    def test_cli(self):
+        self.m.end_log(self.now)
+        _write_atomic(self.until, f"{int(time.time()) + 600}\n".encode())
+        self.m.end_log()
+        out = _run_cli(["--mode", self.path, self.ended])
+        self.assertEqual(out, f"strict\t{P.ENDED_REASON}\n")
+        self.assertTrue(_run_cli(["--mode", self.path]).startswith("log\t"))
+
+
+class UploadLimitTests(unittest.TestCase):
+    """uploads.UploadLimit: log mode's limits on data sent where strict mode wouldn't allow."""
+
+    def test_per_request(self):
+        u = U.UploadLimit(per_flow=100, per_window=1000)
+        self.assertEqual(u.allow(None, 100, now=0), (True, None))
+        ok, why = u.allow(None, 101, now=0)
+        self.assertFalse(ok)
+        self.assertIn("one request", why)
+
+    def test_per_connection_adds_up(self):
+        u = U.UploadLimit(per_flow=100, per_window=1000)
+        for _ in range(5):
+            self.assertTrue(u.allow("c1", 20, now=0)[0])
+        ok, why = u.allow("c1", 1, now=0)
+        self.assertFalse(ok)
+        self.assertIn("one connection", why)
+        self.assertTrue(u.allow("c2", 20, now=0)[0])   # another connection: its own count
+        u.end("c1")
+        self.assertTrue(u.allow("c1", 20, now=0)[0])   # ended: counted afresh
+
+    def test_window_across_requests_and_hosts(self):
+        u = U.UploadLimit(per_flow=100, per_window=250, window=3600)
+        for t in (0, 1, 2):
+            self.assertTrue(u.allow(None, 80, now=t)[0])
+        ok, why = u.allow(None, 80, now=3)
+        self.assertFalse(ok)
+        self.assertIn("last hour", why)
+        self.assertTrue(u.allow(None, 10, now=4)[0])     # what still fits
+        self.assertTrue(u.allow(None, 80, now=3600.5)[0])  # the first one aged out
+
+    def test_refused_is_not_counted(self):
+        u = U.UploadLimit(per_flow=100, per_window=150)
+        self.assertFalse(u.allow(None, 120, now=0)[0])
+        self.assertTrue(u.allow(None, 100, now=0)[0])
+
+    def test_env(self):
+        old = dict(os.environ)
+        try:
+            for kb, mb, want in (("", "", (1024 * 1024, 16 * 1048576)), ("10", "2", (10240, 2 * 1048576)),
+                                 ("0", "0", (0, 0)), ("-5", "x", (1024 * 1024, 16 * 1048576)),
+                                 ("1e9", " 3", (1024 * 1024, 16 * 1048576)), ("١", "", (1024 * 1024, 16 * 1048576))):
+                os.environ["LOG_UPLOAD_MAX_KB"], os.environ["LOG_UPLOAD_HOUR_MB"] = kb, mb
+                u = U.UploadLimit.from_env()
+                self.assertEqual((u.per_flow, u.per_window), want, (kb, mb))
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        u = U.UploadLimit(0, 0)
+        self.assertTrue(u.allow(None, 0, now=0)[0])
+        self.assertFalse(u.allow(None, 1, now=0)[0])
 
 
 class PinTests(unittest.TestCase):

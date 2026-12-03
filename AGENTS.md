@@ -27,14 +27,17 @@ regression unless the user explicitly asked for it. Read
 | `proxy/policy.py` | pure policy parser/matcher, file reloaders, CLI (`--check`, `--test`, `--mode`) |
 | `proxy/redact.py` | stdlib-only credential redaction for URLs, JSON, form bodies |
 | `proxy/apiguard.py` | stdlib-only model-API guard: refuses remote MCP, web_fetch, URL sources, hosted agents |
+| `proxy/uploads.py` | stdlib-only log-mode upload limits (per request/connection, per hour) |
 | `proxy/pins.py` | stdlib-only credential pinning: which credentials a request carries, login window, hash store |
-| `proxy/test_policy.py` | unittest suite for `policy.py`, `redact.py`, `pins.py` and the shipped policy (runs on the host) |
+| `proxy/test_policy.py` | unittest suite for `policy.py`, `redact.py`, `pins.py`, `uploads.py` and the shipped policy (runs on the host) |
 | `proxy/test_audit.py` | pinning tests through the real addon hooks; needs mitmproxy, runs in the proxy container |
 | `policy/strict.policy` | curated allowlist (committed, public): no company/personal hosts |
 | `policy/local.policy` | the user's own hosts (company domains, `sandbox allow`); optional, gitignored, merged live |
 | `policy/mode` | runtime state `log`/`strict` (missing/invalid = strict), written by the host, gitignored |
 | `policy/pin-window` | login window end (epoch s), written by `sandbox login`, gitignored |
+| `policy/mode-until` | when log mode ends (epoch s or `never`; missing/invalid/past = strict), written by `sandbox mode log`, gitignored |
 | `state/pins.json` | SHA-256 hashes of pinned AI credentials; proxy-only mount, gitignored |
+| `state/mode-ended` | written by the proxy when the agent ends log mode (`POST http://sandbox-mode.invalid/strict`): copy of mode-until; removed by `sandbox mode`; gitignored |
 | `bin/sandbox` | host-side bash wrapper for everything (up, shell, mode, allow, denied, in, out, git-push, vm, ...); `vm_mounts` = what the Colima VM sees |
 | `completions/_sandbox` | zsh completion; never runs git (reads dir names and ref files) |
 | `bin/selftest.sh` | `sandbox selftest [--modes]`: end-to-end checks of the running stack, audit log as oracle |
@@ -56,7 +59,7 @@ With the stack running, `bin/sandbox selftest` checks the invariants end to end.
 ## Always
 
 - Don't commit unless asked. Never commit `logs/`, `ca/`, `state/`, `policy/mode`,
-  `policy/local.policy`, `policy/pin-window`, `.managed.override.yml`, or `bundles/`.
+  `policy/mode-until`, `policy/local.policy`, `policy/pin-window`, `.managed.override.yml`, or `bundles/`.
 - The repository is public: no company names, internal hosts, personal paths or emails in
   committed files. User-specific hosts go in `policy/local.policy`.
 

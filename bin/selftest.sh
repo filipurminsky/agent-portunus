@@ -275,6 +275,7 @@ st_dind() {
 st_strict() {
   local r p="/sandbox-selftest-$ST_RUN"
   echo "Strict mode"
+  st_is "the proxy tells the agent the mode (http://sandbox-mode.invalid/)" "$(st_mode_endpoint)" strict
   read -r -a r <<< "$(st_curl https://api.github.com/zen)"
   st_is "allowed: GET https://api.github.com/zen" "${r[0]}" 200
   st_log "  ...logged as allow" '.type == "http" and .host == "api.github.com" and .policy.verdict == "allow"'
@@ -324,12 +325,26 @@ st_strict() {
   st_refused "private address refused: host.docker.internal" https://host.docker.internal/
 }
 
+# What http://sandbox-mode.invalid/ says from inside the sandbox (answered by the proxy).
+st_mode_endpoint() {
+  compose exec -T -u agent sandbox curl -s -m 10 http://sandbox-mode.invalid/ </dev/null 2>/dev/null | cut -d, -f1
+}
+
 st_logmode() {
-  local p="/sandbox-selftest-$ST_RUN"
+  local p="/sandbox-selftest-$ST_RUN" r
   echo "Log mode"
+  st_is "the proxy tells the agent the mode (http://sandbox-mode.invalid/)" "$(st_mode_endpoint)" log
   st_curl "https://example.com$p" >/dev/null
   st_log "would-deny request passes and is tagged" \
     "(.url // \"\" | endswith(\"$p\")) and .host == \"example.com\" and .policy.verdict == \"would-deny\""
+  # Upload limits (proxy/uploads.py): a 2 MiB body to a host strict mode refuses is stopped
+  # by the proxy itself; a small one passes (would-deny). Assumes the default 1 MiB limit.
+  r=$(compose exec -T -u agent sandbox sh -c \
+        'head -c 2097152 /dev/zero | curl -s -m 20 -o /dev/null -w "%{http_code}" -X POST --data-binary @- "$1"' \
+        _ "https://example.com$p-up" </dev/null 2>/dev/null || true)
+  st_is "log mode: a 2 MiB upload to a host strict refuses is blocked (403)" "$r" 403
+  st_log "  ...logged with the upload-limit reason" \
+    "(.url // \"\" | endswith(\"$p-up\")) and .policy.verdict == \"deny\" and (.policy.reason | test(\"one request\"))" example.com
   # The non-public block is the one check that matters in log mode: nothing else stops these.
   local t h want
   for t in http://169.254.169.254/ http://10.0.0.1/ http://host.docker.internal/ https://localtest.me/; do
@@ -339,6 +354,38 @@ st_logmode() {
     want="non-public address"; [[ "$h" != host.docker.internal ]] || want="non-public address|dns failure"
     st_log "  ...non-public reason" ".type == \"blocked\" and .host == \"$h\" and (.reason | test(\"$want\"))" "$h"
   done
+}
+
+# The sandbox can end log mode (POST http://sandbox-mode.invalid/strict), never start it.
+st_sandbox_ends_log() {
+  local r
+  echo "Log mode ended from the sandbox (and it can't be started from there)"
+  r=$(compose exec -T -u agent sandbox curl -s -m 10 -X POST http://sandbox-mode.invalid/strict </dev/null 2>/dev/null || true)
+  st_is "POST /strict from the sandbox ends log mode" "${r%%$'\n'*}" "strict (log mode ended)"
+  st_is "  ...the proxy says strict" "$(st_mode_endpoint)" strict
+  st_refused "  ...example.com refused" https://example.com/
+  st_log "  ...refused under mode strict" '.type == "blocked" and .host == "example.com" and .mode == "strict"' example.com
+  st_log "  ...logged as ended-from-sandbox" '.type == "mode" and .event == "ended-from-sandbox"'
+  st_is "  ...sandbox mode on the host says so" "$(current_mode)" "strict (log mode ended from the sandbox)"
+  st_is "  ...policy/mode untouched (the proxy can't write it)" "$(cat policy/mode)" log
+  for r in "POST /log" "PUT /" "GET /strict" "POST /"; do
+    st_is "the sandbox can't switch the mode with $r (403)" "$(compose exec -T -u agent sandbox \
+      curl -s -m 10 -o /dev/null -w '%{http_code}' -X "${r% *}" "http://sandbox-mode.invalid${r#* }" </dev/null 2>/dev/null || true)" 403
+  done
+  st_is "  ...still strict" "$(st_mode_endpoint)" strict
+  st_log "  ...attempts logged as blocked" '.type == "blocked" and .host == "sandbox-mode.invalid"'
+  # The host's next `sandbox mode log` (a new end; the marker goes) starts log mode again.
+  rm -f state/mode-ended
+  write_until "$(( $(date +%s) + 600 ))"; sleep 1
+  st_is "a new log mode from the host works again" "$(st_mode_endpoint)" log
+}
+
+st_ended_log() {
+  echo "Log mode past its end (policy/mode-until in the past: must be strict)"
+  st_is "sandbox mode reports strict" "$(current_mode | cut -d' ' -f1)" strict
+  st_refused "example.com refused" https://example.com/
+  st_log "  ...refused under mode strict" \
+    '.type == "blocked" and .host == "example.com" and .mode == "strict"' example.com
 }
 
 st_invalid_mode() {
@@ -393,6 +440,8 @@ st_repos_run() {
   if out=$("$ROOT/bin/sandbox" in --as "$name" "$src" 2>&1); then st_ok "in: host clone -> /workspace/$name"
   else st_bad "in: host clone -> /workspace/$name" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; return 1; fi
   st_is "in: sandbox HEAD is the host clone's" "$(st_agent "$name" 'git rev-parse HEAD' 2>&1 || true)" "$h1"
+  st_is "in: the sandbox repo commits as the host clone does (user.email)" \
+    "$(st_agent "$name" 'git config --local user.email' 2>&1 || true)" "$(hgit -C "$src" config user.email || true)"
 
   # The agent commits, then plants traps. Each one touches the host marker (no such directory
   # in the container) and a container-only control file.
@@ -478,12 +527,156 @@ st_repos_run() {
   st_is "in again: origin/main updated, the agent's main untouched" \
     "$(st_agent "$name" 'git rev-parse refs/remotes/origin/main refs/heads/main' 2>&1 | tr '\n' ' ' || true)" "$h2 $ha "
 
+  st_repos_refs "$name" "$t" "$h1" || true
+
   if [[ -e "$mark" ]]; then st_bad "no planted hook or config ran on the host" "marker $mark exists"
   else st_ok "no planted hook or config ran on the host"; fi
 }
 
+# Branch names, imports and output, on st_repos_run's repo and clones (after `in again`). The
+# agent plants branches named like the clone's remote branches (origin/main), its sandbox/*
+# namespace, another case of a host branch (KEEP for keep: one file on macOS), a branch that
+# touches files that run code, objects fsck must refuse, an oversized branch, and a hook that
+# prints a terminal escape. Oracle: the host clone's refs and the CLI's output.
+st_repos_refs() {
+  local name="$1" t="$2" src="$2/src" dst="$2/dst" h1="$3" out hm hy want got r flagged b
+  local g='g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c user.name=agent -c user.email=agent@sandbox.local -c commit.gpgsign=false "$@"; }'
+  out=$(st_agent "$name" "set -eu; $g"'
+    g switch -q main
+    echo four >> f; g commit -q -a -m four
+    echo "hm $(g rev-parse HEAD)"
+    g switch -q -c feat-y
+    mkdir -p .github/workflows sub
+    echo "on: push" > .github/workflows/x.yml; echo "echo hi" > .envrc; echo "all:" > sub/Makefile
+    echo "* text" > .GitAttributes; echo notes > notes.txt; echo "# agent" > CLAUDE.md
+    ln -s /etc/passwd link; chmod +x f
+    g add -A
+    g update-index --add --cacheinfo "160000,$(g rev-parse HEAD),mod"
+    g commit -q -m y
+    echo "hy $(g rev-parse HEAD)"
+    g switch -q main
+    for d in origin/main sandbox/feat-y KEEP; do
+      g update-ref "refs/heads/$d" "$(g commit-tree "main^{tree}" -p main -m "decoy $d")"
+    done
+    g switch -q -c bad-mod
+    printf "[submodule \"../../x\"]\n\tpath = x\n\turl = https://example.invalid/x\n" > .gitmodules
+    g add .gitmodules; g commit -q -m bad-mod
+    g switch -q main
+    hex2bin() { printf "$(printf "%s" "$1" | sed "s/../\\\\x&/g")"; }
+    blob=$(printf "x\n" | g hash-object -w --stdin)
+    sub=$({ printf "100644 config\0"; hex2bin "$blob"; } | g hash-object -t tree --literally -w --stdin)
+    top=$({ printf "40000 .GIT\0"; hex2bin "$sub"; printf "100644 f\0"; hex2bin "$(g rev-parse main:f)"; } \
+          | g hash-object -t tree --literally -w --stdin)
+    g update-ref refs/heads/bad-git "$(g commit-tree "$top" -p main -m bad-git)"
+    g switch -q -c big
+    head -c 2621440 /dev/urandom > big.bin; g add big.bin; g commit -q -m big
+    g switch -q main
+    cat > .git/hooks/reference-transaction <<"EOF"
+#!/bin/sh
+printf "\033]0;selftest\007" >&2
+EOF
+    chmod +x .git/hooks/reference-transaction' 2>&1 || true)
+  hm=$(awk '$1 == "hm" {print $2}' <<<"$out"); hy=$(awk '$1 == "hy" {print $2}' <<<"$out")
+  if [[ ! "$hm" =~ ^[0-9a-f]{40,64}$ || ! "$hy" =~ ^[0-9a-f]{40,64}$ ]]; then
+    st_bad "agent plants decoy branches" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; return 1
+  fi
+
+  # The default branch isn't moved, also when it isn't checked out.
+  hgit -C "$dst" checkout -q --detach
+  out=$("$ROOT/bin/sandbox" out "$name" "$dst" main 2>&1) || st_bad "out: main with the host clone's HEAD detached" "$(tail -n 1 <<<"$out" | sanitize)"
+  st_is "out: the default branch is not moved (not checked out either)" \
+    "$(hgit -C "$dst" rev-parse -q --verify refs/heads/main || true)" "$h1"
+  if grep -qF "fetch . refs/remotes/sandbox/main:refs/heads/main" <<<"$out"; then st_ok "out: prints the fast-forward command for it instead"
+  else st_bad "out: prints the fast-forward command for it instead" "$(grep 'local:' <<<"$out" | sanitize | head -n 1)"; fi
+  hgit -C "$dst" checkout -q main
+
+  # git-push compares with refs/remotes/origin/main, whatever a local branch origin/main says.
+  hgit -C "$dst" update-ref refs/heads/origin/main "$hm"
+  out=$("$ROOT/bin/sandbox" git-push "$dst" main 2>&1 </dev/null || true)
+  want=$(hgit -C "$dst" rev-list --count refs/remotes/origin/main..refs/remotes/sandbox/main || true)
+  got=$(sed -n 's/^== sandbox\/main -> origin main: \([0-9]*\) commit.*/\1/p' <<<"$out")
+  st_is "git-push: the preview counts against refs/remotes/origin/main, not a local origin/main" "$got" "$want"
+  hgit -C "$dst" update-ref -d refs/heads/origin/main
+
+  # -f never rewrites the remote's default branch, also when a local branch makes its short
+  # name ambiguous (symbolic-ref --short then says remotes/origin/devel).
+  hgit -C "$dst" update-ref refs/remotes/origin/devel "$h1"
+  hgit -C "$dst" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/devel
+  hgit -C "$dst" update-ref refs/heads/origin/devel "$h1"
+  hgit -C "$dst" update-ref refs/remotes/sandbox/devel "$hm"
+  st_cli_refuses "git-push -f: refuses the remote's default branch, also next to a local origin/<it>" \
+    "default branch" git-push -y -f "$dst" devel
+  hgit -C "$dst" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+  for r in refs/remotes/origin/devel refs/heads/origin/devel refs/remotes/sandbox/devel; do
+    hgit -C "$dst" update-ref -d "$r" || true
+  done
+
+  # Decoy names stay in refs/remotes/sandbox/; keep, checked out, isn't moved by KEEP.
+  hgit -C "$dst" update-ref refs/heads/keep "$h1"
+  hgit -C "$dst" symbolic-ref HEAD refs/heads/keep
+  out=$("$ROOT/bin/sandbox" out "$name" "$dst" origin/main sandbox/feat-y KEEP feat-y 2>&1) \
+    || st_bad "out: decoy branches brought out" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"
+  st_is "out: no local branch for origin/main, sandbox/feat-y, KEEP; feat-y created" \
+    "$(hgit -C "$dst" for-each-ref --format='%(refname:lstrip=2)' refs/heads | LC_ALL=C sort | tr '\n' ' ')" "feat-x feat-y keep main "
+  st_is "out: the checked-out keep is not moved by KEEP" "$(hgit -C "$dst" rev-parse -q --verify refs/heads/keep || true)" "$h1"
+  st_is "out: the decoys are in refs/remotes/sandbox/" \
+    "$(hgit -C "$dst" for-each-ref --format='%(refname)' refs/remotes/sandbox/origin refs/remotes/sandbox/sandbox | wc -l | tr -d ' ')" 2
+  if grep -qF "..refs/remotes/sandbox/feat-y" <<<"$out"; then st_ok "out: the review command uses full refnames"
+  else st_bad "out: the review command uses full refnames" "$(grep 'review:' <<<"$out" | sanitize | tail -n 1)"; fi
+  flagged=".GitAttributes .envrc .github/workflows/x.yml CLAUDE.md f link mod sub/Makefile "
+  st_is "out: lists the changed files that can run code (not notes.txt)" \
+    "$(awk '/^  !! / {print $NF}' <<<"$out" | LC_ALL=C sort | tr '\n' ' ')" "$flagged"
+  out=$("$ROOT/bin/sandbox" git-push "$dst" feat-y 2>&1 </dev/null || true)
+  st_is "git-push: the preview lists the same files" \
+    "$(awk '/^  !! / {print $NF}' <<<"$out" | LC_ALL=C sort | tr '\n' ' ')" "$flagged"
+  # Incremental: the bundle needs commits the clone has (prerequisites), not all history.
+  b=$(ls -t "$BUNDLE_DIR/$name"-*.bundle 2>/dev/null | head -n 1 || true)
+  st_is "out: the bundle is incremental (has prerequisites)" \
+    "$([[ -n "$b" ]] && LC_ALL=C sed -n '/^$/q; /^-/p' "$b" | grep -q . && echo yes || echo no)" yes
+  # git-push refuses a name that is another case of a remote branch (one file on macOS).
+  hgit -C "$dst" update-ref refs/remotes/origin/feat-q "$h1"
+  hgit -C "$dst" update-ref refs/remotes/sandbox/FEAT-Q "$hm"
+  st_cli_refuses "git-push: refuses a case twin of a remote branch" "clashes with a branch of origin" \
+    git-push -y "$dst" FEAT-Q
+  st_is "git-push: nothing pushed for it" \
+    "$(hgit -C "$t/remote.git" for-each-ref refs/heads/FEAT-Q refs/heads/feat-q | wc -l | tr -d ' ')" 0
+  hgit -C "$dst" update-ref -d refs/remotes/origin/feat-q; hgit -C "$dst" update-ref -d refs/remotes/sandbox/FEAT-Q
+  hgit -C "$dst" symbolic-ref HEAD refs/heads/main
+
+  # Only the branches asked for come in, whatever else the (agent-made) bundle holds. The
+  # container's git doesn't add branches, so this drives import_bundle with a host-made one.
+  { st_hgit -C "$src" branch -f feat-z && st_hgit -C "$src" branch -f extra-z \
+      && st_hgit -C "$src" bundle create -q "$t/x.bundle" refs/heads/feat-z refs/heads/extra-z; } >/dev/null 2>&1
+  ( import_bundle "$dst" "" "$t/x.bundle" feat-z ) >/dev/null 2>&1 || true
+  st_is "out: only the requested branches of a bundle are imported" \
+    "$(hgit -C "$dst" for-each-ref --format='%(refname:lstrip=3)' refs/remotes/sandbox/feat-z refs/remotes/sandbox/extra-z | tr '\n' ' ')" "feat-z "
+
+  # fsck (transfer.fsckObjects, strict) refuses what checkout would trip on.
+  st_cli_refuses "out: fsck refuses a .gitmodules with a ../ submodule name" "Fetch from the bundle failed" \
+    out "$name" "$dst" bad-mod
+  st_cli_refuses "out: fsck refuses a tree entry named .GIT" "Fetch from the bundle failed" out "$name" "$dst" bad-git
+  st_is "out: nothing imported from either" \
+    "$(hgit -C "$dst" for-each-ref refs/remotes/sandbox/bad-mod refs/remotes/sandbox/bad-git | wc -l | tr -d ' ')" 0
+
+  # Bundle size cap.
+  SANDBOX_BUNDLE_MAX_MB=1 st_cli_refuses "out: a bundle over SANDBOX_BUNDLE_MAX_MB is refused" \
+    SANDBOX_BUNDLE_MAX_MB out "$name" "$dst" big
+  st_is "out: nothing imported, no partial bundle left" \
+    "$(hgit -C "$dst" rev-parse -q --verify refs/remotes/sandbox/big || echo none) $(find "$BUNDLE_DIR" -name '.tmp.*' | wc -l | tr -d ' ')" "none 0"
+
+  # Output from the container (here: the agent's hook during `in`) reaches the terminal sanitized.
+  { echo five >> "$src/f" && st_hgit -C "$src" commit -q -a -m five; } >/dev/null 2>&1
+  out=$("$ROOT/bin/sandbox" in --as "$name" "$src" 2>&1 || true)
+  st_is "in again: incremental (the bundle sent has prerequisites)" \
+    "$(st_agent "$name" 'LC_ALL=C sed -n "/^\$/q; /^-/p" "$HOME/.cache/sandbox-send/$1.bundle" | grep -c . || true' "$name" 2>&1 \
+       | awk '$1 > 0 {print "yes"}')" yes
+  if [[ "$out" == *$'\033'* ]]; then st_bad "in: the agent's hook output reaches the terminal sanitized" "ESC in the output"
+  elif [[ "$out" == *"]0;selftest"* ]]; then st_ok "in: the agent's hook output reaches the terminal sanitized"
+  else st_note "in: the planted hook printed nothing, so sanitizing wasn't exercised"; fi
+}
+
 selftest() {
-  local modes="" orig
+  local modes="" orig orig_until
   case "${1:-}" in
     "") ;;
     --modes) modes=1 ;;
@@ -503,14 +696,19 @@ selftest() {
     # waits instead of being silently overwritten by the restore.
     lock_policy
     orig=$(current_mode); orig=${orig%% *}
+    orig_until=$(cat policy/mode-until 2>/dev/null || true)
+    [[ "$orig_until" =~ ^([0-9]+|never)$ ]] || orig_until=""
     # shellcheck disable=SC2034  # read by bin/sandbox's cleanup() (EXIT trap): restores the mode
-    RESTORE_MODE="$orig"
+    RESTORE_MODE="$orig" RESTORE_UNTIL="$orig_until"
     st_set_mode strict; st_strict; echo
-    st_set_mode log; st_logmode; echo
+    write_until "$(( $(date +%s) + 600 ))"; st_set_mode log; st_logmode; echo
+    st_sandbox_ends_log; echo
+    write_until "$(( $(date +%s) - 1 ))"; st_set_mode log; st_ended_log; echo
     st_set_mode bogus; st_invalid_mode; echo
+    if [[ -n "$orig_until" ]]; then write_until "$orig_until"; else rm -f policy/mode-until; fi
     st_set_mode "$orig"
     # shellcheck disable=SC2034  # see above
-    RESTORE_MODE=""
+    RESTORE_MODE="" RESTORE_UNTIL=""
     unlock_policy
     echo "egress mode restored: $orig"
   else

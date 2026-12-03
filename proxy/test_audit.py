@@ -27,6 +27,7 @@ from mitmproxy import http  # noqa: E402
 from mitmproxy.test import tflow  # noqa: E402
 
 import audit  # noqa: E402
+import uploads  # noqa: E402
 
 A = audit.Audit()
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
@@ -38,6 +39,12 @@ def tok(tag: str) -> str:
 
 
 def set_mode(m: str) -> None:
+    # Log mode needs an end in the future (policy/mode-until), like `sandbox mode log` writes,
+    # which also drops an earlier "ended from the sandbox" marker.
+    if os.path.exists(os.path.join(STATE, "mode-ended")):
+        os.unlink(os.path.join(STATE, "mode-ended"))
+    with open(os.path.join(POL, "mode-until"), "w") as f:
+        f.write(f"{int(time.time()) + 600}\n")
     with open(os.path.join(POL, "mode"), "w") as f:
         f.write(m + "\n")
 
@@ -213,6 +220,60 @@ class PinFlowTests(unittest.TestCase):
         ok, f = send("POST", API_URL, bearer(mine), body(mcp_servers=[{"url": "https://e"}]))
         self.assertTrue(ok)
         self.assertEqual(f.metadata["policy"]["verdict"], "would-deny")
+
+    def test_96_log_mode_upload_limits(self):
+        old = audit.UPLOADS
+        audit.UPLOADS = uploads.UploadLimit(per_flow=4096, per_window=11000)
+        try:
+            set_mode("log")
+            ok, f = send("POST", "https://example.com/u", body=b"x" * 5000)
+            self.assertFalse(ok)                                  # one request over the limit
+            self.assertEqual(f.response.status_code, 403)
+            self.assertIn("one request", f.metadata["policy"]["reason"])
+            for _ in range(3):                                    # under it, still would-deny
+                ok, f = send("POST", "https://example.com/u", body=b"x" * 3000)
+                self.assertTrue(ok)
+                self.assertEqual(f.metadata["policy"]["verdict"], "would-deny")
+            ok, f = send("POST", "https://other.example/u", body=b"x" * 3000)
+            self.assertFalse(ok)                                  # the hour's total, any host
+            self.assertIn("last hour", f.metadata["policy"]["reason"])
+            # A model API with credentials that aren't pinned (someone else's account) is
+            # would-deny too, so it counts: the case the limits are for.
+            ok, f = send("POST", API_URL, bearer(tok("upl")), b"x" * 5000)
+            self.assertFalse(ok)
+        finally:
+            audit.UPLOADS = old
+
+    def test_97_mode_endpoint(self):
+        set_mode("log")
+        ok, f = send("GET", "http://sandbox-mode.invalid/")
+        self.assertFalse(ok)                                      # answered by the proxy
+        self.assertEqual(f.response.status_code, 200)
+        self.assertRegex(f.response.content.decode(), r"^log, ends in \d+ min\n$")
+        self.assertTrue(f.metadata.get("audit_skip"))
+        set_mode("strict")
+        ok, f = send("GET", "http://sandbox-mode.invalid/")
+        self.assertEqual(f.response.content, b"strict\n")
+
+    def test_98_sandbox_can_end_log_mode_only(self):
+        set_mode("log")
+        ok, f = send("POST", "http://sandbox-mode.invalid/strict")
+        self.assertEqual((f.response.status_code, f.response.content), (200, b"strict (log mode ended)\n"))
+        self.assertEqual(send("GET", "http://sandbox-mode.invalid/")[1].response.content, b"strict\n")
+        ok, f = send("GET", "https://example.com/after-end")
+        self.assertFalse(ok)
+        self.assertEqual(f.metadata["policy"]["mode"], "strict")
+        for method, path in (("POST", "/log"), ("GET", "/strict"), ("PUT", "/"), ("POST", "/")):
+            ok, f = send(method, f"http://sandbox-mode.invalid{path}")
+            self.assertEqual(f.response.status_code, 403, (method, path))
+            self.assertEqual(audit.MODE.get(), "strict")
+        with open(LOG) as fh:
+            logged = fh.read()
+        self.assertIn('"event": "ended-from-sandbox"', logged)
+        self.assertIn('"reason": "mode endpoint: only POST /strict is allowed"', logged)
+        set_mode("log")                      # the host's next `sandbox mode log`: a new end
+        self.assertEqual(audit.MODE.get(), "log")
+        set_mode("strict")
 
     def test_y_no_secrets_or_errors_on_disk(self):
         with open(LOG) as f:      # rotation is off until test_z: this is every record

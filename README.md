@@ -112,7 +112,10 @@ finished. Your workspace and logins persist across restarts.
   `log` mode permits requests to any public destination.
 - Run host Git and IDEs that automatically execute Git or project tasks only in
   your host-owned clone. The agent controls the files and Git configuration inside
-  `~/sandbox`.
+  `~/sandbox`. That includes shell prompts that show Git status (oh-my-zsh, starship,
+  ...): there, `cd ~/sandbox/repo` alone runs Git in the agent's repo. Add
+  `eval "$(sandbox shell-init)"` to `~/.zshrc` so Git refuses to run there (see
+  [workflows](docs/workflows.md)).
 
 ## Guides
 

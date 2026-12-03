@@ -447,12 +447,16 @@ pins_cmd() {
   esac
 }
 
-# Run proxy/policy.py with the same Python the proxy uses.
+# Run proxy/policy.py with the same Python the proxy uses. Use the host
+# file owner's UID/GID, just like the running proxy after it drops privileges.
+# An exec as the container's initial user need not have DAC_OVERRIDE, so it
+# may not be able to read a 0600 candidate (or local.policy) on Linux.
 policy_py() {
   if [[ -n "$(compose ps -q --status running proxy 2>/dev/null)" ]]; then
-    compose exec -T proxy python3 /addon/policy.py "$@"
+    compose exec -T -u "$USER_UID:$USER_GID" proxy python3 /addon/policy.py "$@"
   else
-    docker run --rm -v "$ROOT/proxy:/addon:ro" -v "$ROOT/policy:/policy:ro" \
+    docker run --rm --user "$USER_UID:$USER_GID" \
+      -v "$ROOT/proxy:/addon:ro" -v "$ROOT/policy:/policy:ro" \
       --entrypoint python3 "$MITM_IMAGE" /addon/policy.py "$@"
   fi
 }

@@ -2,7 +2,9 @@
 
 ## What is enforced
 
-- Only `$SANDBOX_DIR` (default `~/sandbox`) is mounted read-write at `/workspace`. The
+- By default `/workspace` is a project-scoped Docker named volume, not a host bind mount.
+  On macOS it stays in the Docker VM. Opt-in `SANDBOX_WORKSPACE=bind` mounts only
+  `$SANDBOX_DIR` (default `~/sandbox`) read-write at `/workspace`. The
   wrapper resolves it and refuses `/`, `~` or any ancestor of it, this checkout, and paths
   overlapping `~/.ssh`, `.aws`, `.config`, `.gnupg`, `.claude`, `.codex`, `.docker`, `.kube`,
   `Library`.
@@ -280,7 +282,7 @@ cert), and all three are gitignored. The proxy rotates the log at 100 MB and kee
 
 ## Caveats
 
-1. **Host git is the escape hatch.** Don't run host git, or open host IDEs that run
+1. **Host git is the escape hatch in bind mode or an old host workspace.** Don't run host git, or open host IDEs that run
    git/tasks automatically, inside `$SANDBOX_DIR`; use `sandbox in` and `sandbox out`. A shell
    prompt that shows git status runs git as soon as you `cd` there (a shell guard that makes
    git refuse to run there is in [workflows.md](workflows.md)). `sandbox check` is
@@ -290,9 +292,9 @@ cert), and all three are gitignored. The proxy rotates the log at 100 MB and kee
    agent config on your Mac. `out` and `git-push` list such files, as a pointer, not a review.
 2. Anything inside the sandbox is readable by the agent, including the Claude/Codex tokens in
    the volumes. Company and personal logins share one sandbox. If you need them separated, run
-   a second copy of this checkout with its own `COMPOSE_PROJECT_NAME` and `SANDBOX_DIR`, e.g.
-   `COMPOSE_PROJECT_NAME=agent-portunus-personal SANDBOX_DIR=~/sandbox-personal sandbox up`
-   (set both every time, e.g. in a shell alias). The project name keeps containers, volumes
+   a second copy of this checkout with its own `COMPOSE_PROJECT_NAME`, e.g.
+   `COMPOSE_PROJECT_NAME=agent-portunus-personal sandbox up`
+   (set it every time, e.g. in a shell alias; if using bind mode also use a separate `SANDBOX_DIR`). The project name keeps containers, volumes
    and image tags apart, and on Colima gives the copy its own VM (`sandbox vm start` with the
    same variables). `bin/sandbox` refuses to run when the project name already belongs to
    another checkout: its containers, or its login volumes after `sandbox down` (the owner

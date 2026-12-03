@@ -61,6 +61,13 @@ jobs:
         run: bin/sandbox policy-selftest
       - name: Selftest, all modes
         run: bin/sandbox selftest --modes
+      - name: Workspace persists across down and up
+        run: |
+          docker compose exec -T -u agent sandbox sh -c 'printf "%s" persistence-test > /workspace/.ci-persistence'
+          bin/sandbox down
+          bin/sandbox up
+          test "$(docker compose exec -T -u agent sandbox cat /workspace/.ci-persistence)" = persistence-test
+          docker compose exec -T -u agent sandbox rm /workspace/.ci-persistence
       - name: Diagnostics
         if: failure()
         run: |

@@ -63,7 +63,17 @@ git clone git@github.com:org/repo.git ~/git/repo
 sandbox in ~/git/repo                 # -> /workspace/repo, current branch checked out
 ```
 
-Inside the clone, `cd ~/git/repo && sandbox in` does the same.
+Inside the clone, `cd ~/git/repo && sandbox in` does the same. To start working on it, from
+the same clone:
+
+```sh
+sandbox shell --repo                  # new tmux window in /workspace/repo (session "main")
+```
+
+`in` and `out` record the sandbox repo in the clone's git config (`sandbox.repo`), so
+`shell --repo` finds it, under its `--as` name too, and you can't start the agent in the
+wrong project by mistake. If the clone hasn't been imported, it prints the `sandbox in`
+command instead.
 
 What goes in: `HEAD`, local branches and tags. Not stashes (they can hold uncommitted work)
 and not remote-tracking branches; to copy in only some, name them: `sandbox in ~/git/repo main

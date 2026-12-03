@@ -22,8 +22,11 @@ explicitly asked for it.
    future epoch second (at most 7 days ahead) or exactly `never`, checked against the clock
    on every request (`policy._expire`), so log mode ends without any write; missing, empty,
    unreadable, invalid UTF-8 or unknown means `strict`, and a failed read is never cached.
-   The host reads the mode with the same parser (`policy.py --mode`). A policy file with
-   errors keeps the last good policy, and if none exists strict denies everything. Every
+   The host reads the mode with the same parser (`policy.py --mode`). Temporary rules
+   (`until=EPOCH`, `sandbox allow --for`) are checked against the proxy's clock in
+   `Policy.rules_for` on every request and connection, never only at load; an `until` more
+   than 7 days ahead is a parse error, an expired one is not (the file stays valid). A
+   policy file with errors keeps the last good policy, and if none exists strict denies everything. Every
    addon hook fails closed on an exception (connection refused, flow killed, messages
    dropped). The addon is baked into the proxy image and loaded by `proxy/launch.py`
    (no `-s`, no live reload); if it fails to import, the proxy exits before listening, and
@@ -36,7 +39,10 @@ explicitly asked for it.
 6. **Log mode is size-limited:** what strict mode would refuse is forwarded only within
    `uploads.UploadLimit` (per request / connection, and per rolling hour across all
    destinations; client->server bytes: HTTP body + URL + headers, WebSocket messages, raw
-   TCP). Refused traffic doesn't count; strict-allowed traffic never counts. An invalid
+   TCP). Refused traffic doesn't count, except the DNS lookup: in log mode `server_connect`
+   charges the name of a host strict mode doesn't know before resolving it (the query leaves
+   even if the connection is then refused); strict mode never resolves such names. Strict-allowed
+   traffic never counts. An invalid
    setting means the default, never "no limit". `http://sandbox-mode.invalid/` is answered by
    the proxy itself, before any policy check or upstream connection: `GET /` the mode, and
    `POST /strict` ends log mode. **The sandbox can only tighten the mode**: nothing there may
@@ -107,7 +113,11 @@ explicitly asked for it.
     `web_fetch*` tools, tools with `server_url` / `connector_id`, `url` content sources,
     http(s) `image_url` / `file_url`, Managed Agents endpoints. Model endpoints need an
     inspectable JSON body. Client WebSocket messages are checked too. Only the `input` of
-    `*tool_use` blocks is skipped.
+    `*tool_use` blocks is skipped. On OpenAI hosts (`OPENAI_HOSTS`): `web_search*` tools need
+    `external_web_access` exactly `false` (live search opens pages the conversation names), and a
+    WebSocket upgrade (a GET, so the policy allows it) only on `OPENAI_WEBSOCKET_ENDPOINTS`.
+    The policy allows OpenAI writes only on the model endpoints: elsewhere they make OpenAI act
+    outside the proxy (ChatGPT browsing, GPT Actions, connectors, Codex cloud tasks).
 11. **No request streaming:** never enable `stream_large_bodies` (`launch.py` refuses it). A
     streamed request is forwarded before the `request` hook runs, and mitmproxy can switch to
     streaming mid-body. Memory is bounded by the proxy's `mem_limit` instead.

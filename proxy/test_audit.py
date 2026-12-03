@@ -4,6 +4,7 @@ Needs mitmproxy, so it runs in the proxy container (`sandbox selftest` runs it):
   docker compose exec -T proxy python3 -I -B /addon/test_audit.py
 Uses temporary policy/state/log dirs; never touches /state or the real audit log.
 """
+import asyncio
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ os.environ.update(AUDIT_LOG=LOG, POLICY_DIR=POL, PIN_STATE_DIR=STATE, AUDIT_BODI
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mitmproxy import http  # noqa: E402
+from mitmproxy.proxy import server_hooks  # noqa: E402
 from mitmproxy.test import tflow  # noqa: E402
 
 import audit  # noqa: E402
@@ -243,6 +245,58 @@ class PinFlowTests(unittest.TestCase):
             self.assertFalse(ok)
         finally:
             audit.UPLOADS = old
+
+    def test_965_log_mode_dns_lookups_count(self):
+        # A lookup carries the name to its DNS servers before any request is counted, and even
+        # when the connection is refused afterwards: in log mode it counts against the limits.
+        old_up, old_res = audit.UPLOADS, audit._resolve
+        looked_up = []
+
+        async def fake_resolve(host, port):
+            looked_up.append(host)
+            return ["10.0.0.1"]           # attacker's DNS: a private address, so refused
+
+        audit._resolve = fake_resolve
+        audit.UPLOADS = uploads.UploadLimit(per_flow=4096, per_window=200)
+        try:
+            def connect(host, port=443):
+                data = server_hooks.ServerConnectionHookData(
+                    server=tflow.tserver_conn(), client=tflow.tclient_conn())
+                data.server.address = (host, port)
+                asyncio.run(A.server_connect(data))
+                return data.server.error or ""
+
+            set_mode("strict")            # strict: an unknown name is never looked up
+            self.assertIn("not in the strict policy", connect("aaaa.evil.example"))
+            self.assertEqual(looked_up, [])
+            set_mode("log")
+            name = "d" * 40 + ".evil.example"                       # 53 bytes
+            for _ in range(3):
+                self.assertIn("non-public address", connect(name))   # refused, but counted
+            self.assertEqual(len(looked_up), 3)
+            err = connect(name)                                    # 4 * 53 > 200
+            self.assertIn("dns lookup refused", err)
+            self.assertIn("last hour", err)
+            self.assertEqual(len(looked_up), 3, "over the limit: no lookup at all")
+            connect("api.anthropic.com")  # a host strict mode knows: never counted
+            self.assertEqual(looked_up[-1], "api.anthropic.com")
+            connect("1.1.1.1", 80)        # IP literal: no lookup to count
+            self.assertEqual(looked_up[-1], "1.1.1.1")
+        finally:
+            audit.UPLOADS, audit._resolve = old_up, old_res
+            set_mode("strict")
+
+    def test_966_openai_websocket_only_on_model_endpoints(self):
+        set_mode("strict")
+        up = {"upgrade": "websocket", "connection": "Upgrade"}
+        ok, f = send("GET", "https://chatgpt.com/backend-api/codex/responses", up)
+        self.assertTrue(ok)
+        for hdr in (up, {"upgrade": "WebSocket, h2c"}):
+            ok, f = send("GET", "https://chatgpt.com/backend-api/conversation/ws", hdr)
+            self.assertFalse(ok, hdr)
+            self.assertIn(b"WebSocket outside the model endpoints", f.response.content)
+        ok, f = send("GET", "https://chatgpt.com/backend-api/conversation/ws")   # plain GET
+        self.assertTrue(ok)
 
     def test_97_mode_endpoint(self):
         set_mode("log")

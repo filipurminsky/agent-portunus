@@ -96,6 +96,8 @@ dropped, raw TCP tunnels stop carrying data.
   at most 1 MiB per request or connection (body, URL and headers; WebSocket and raw TCP data
   per connection), and 16 MiB in total per rolling hour, across all hosts. Over either, the
   proxy answers 403 or cuts the connection, with the reason in the log.
+  A host name strict mode doesn't know counts too, before the proxy looks it up: the lookup
+  itself carries the name to that domain's DNS servers, even if the connection is then refused.
   `SANDBOX_LOG_UPLOAD_MAX_KB` / `SANDBOX_LOG_UPLOAD_HOUR_MB` change them (then `sandbox up
   proxy`). Traffic strict mode allows (model APIs with your pinned credentials, registries)
   never counts.
@@ -125,7 +127,7 @@ The policy is read-only (GET/HEAD) everywhere except where a write is unavoidabl
 | Group | Allows | Notably denied |
 |---|---|---|
 | anthropic | reads on the Claude hosts; writes only on the paths Claude Code uses (`/v1/messages`, telemetry, feature flags, OAuth token/revoke, saving the `/model` choice), docs, downloads | other write endpoints (files, batches, sharing, account changes), `storage.googleapis.com` |
-| openai | `api.openai.com`, `auth.openai.com`, `chatgpt.com/backend-api/**` | rest of chatgpt.com |
+| openai | reads on `api.openai.com` and `chatgpt.com/backend-api/**`; writes only on the model endpoints (`/v1/responses`, `/backend-api/codex/responses`, and `/compact` etc. below them); `auth.openai.com` login and refresh | other writes: Codex web search (`/backend-api/codex/alpha/search`), ChatGPT conversations (they can browse), GPT Actions, ChatGPT apps and connectors (`/backend-api/ps/mcp`), Codex cloud tasks and environments (`/backend-api/wham/...`), share links, files, Chat Completions, Codex telemetry; rest of chatgpt.com |
 | github | browse, clone/fetch (`git-upload-pack`), LFS download, raw files, releases, `api.github.com` GET | push (`git-receive-pack`), API writes and GraphQL, gists, `uploads.github.com`, packages, ghcr.io |
 | npm | installs, `npm audit` | publish, unpublish, login |
 | python | pypi.org, files.pythonhosted.org, conda channels | `upload.pypi.org`, any POST |
@@ -164,19 +166,38 @@ sandbox policy-selftest         # policy engine + credential-pinning tests, in t
 When the agent hits a site that isn't listed (e.g. a WebFetch of a search result):
 
 ```sh
-sandbox denied [N]                        # hosts refused / would be refused, newest first
+sandbox denied [N]                        # hosts refused / would be refused, newest first, with the cause
 sandbox allow docs.example.com            # read-only (GET,HEAD), all paths; live
 sandbox allow api.example.com GET '/v1/**'    # narrower: methods and path globs
+sandbox allow --for 30m static.example.org GET,HEAD '/dist/**'   # temporary: ends by itself
 sandbox unallow docs.example.com
 ```
 
 `allow` appends to the `[local]` group of `policy/local.policy` (creating the file if
-needed), validates the result, and rolls back if it doesn't parse. Allowing `*` methods prints a warning: that host can then
+needed), validates the result, and rolls back if it doesn't parse. With `--for DURATION`
+(30m, 2h, 1d; at most 7d) the rule carries `until=EPOCH`: the proxy checks it against its own
+clock on every request and connection, so a one-off dependency fetch needs neither log mode
+nor cleanup afterwards. An expired rule stays in the file but never matches; the next
+`allow` / `unallow` drops it. `sandbox status` lists the temporary rules and the time left. A
+rule more than 7 days ahead is a parse error. The proxy needs its image rebuilt
+(`sandbox up proxy`) before it accepts `until=`; until then `allow --for` is refused
+("Policy unchanged"). Allowing `*` methods prints a warning: that host can then
 receive data. Destinations refused for being private (VPN/intranet) aren't listed, because
 `allow` can't override the non-public-address block.
 
-Web search itself (Claude WebSearch, Codex web search) runs on the providers' servers and
-works in strict mode; only opening the results goes through this list.
+`denied` sorts each refusal by its cause and ends with next steps: for a host or path that
+isn't in the policy, the `sandbox policy-test` command for the last request and the narrowest
+`sandbox allow` rule (writes are flagged); for a credential that isn't pinned, `sandbox login`;
+for the model API guard and the fixed network rules (ports, IP literals, raw TCP, domain
+fronting), a note that no `allow` changes them; and refused telemetry, which needs nothing.
+The agents are told the same: explain what failed and why the task needs it, and suggest a
+rule only when the refusal points to a missing one.
+
+Claude's WebSearch runs on Anthropic's servers and works in strict mode; only opening the
+results goes through this list. Codex's web search does not work in strict mode: Codex 0.173
+sends it to `chatgpt.com/backend-api/codex/alpha/search`, whose `open` command makes OpenAI
+fetch any URL the request names, so the endpoint is refused. The hosted `web_search` tool in
+a model request is refused too unless it says `"external_web_access": false`.
 
 If strict mode blocks a Codex request, run `sandbox denied` and review the endpoint before adding a rule.
 
@@ -222,8 +243,10 @@ are refused (403 in strict mode, `would-deny` in log mode):
 | server-side fetch | `web_fetch_*` tools |
 | URL content | image/document blocks with a `url` source; `image_url` / `file_url` set to an http(s) URL |
 | hosted agents | Anthropic Managed Agents endpoints (`/v1/agents`, `/v1/sessions`, ...) |
+| live web access (OpenAI) | `web_search*` tools without `"external_web_access": false` (Codex `web_search = "live"`) |
+| other WebSockets (OpenAI) | a WebSocket upgrade anywhere but the model endpoints (`/backend-api/codex/responses`, `/v1/responses`, `/v1/realtime`) |
 
-Claude Code and Codex don't need any of these. Web search, code execution, base64 images
+Claude Code and Codex don't need any of these. Claude's web search, code execution, base64 images
 and file uploads to your own account still work. The check also covers message batches and
 Codex's WebSocket messages. A model request whose body isn't inspectable JSON is refused.
 
@@ -280,12 +303,13 @@ cert), and all three are gitignored. The proxy rotates the log at 100 MB and kee
    (`api.anthropic.com`, `chatgpt.com/backend-api`, `api.openai.com`), and connectors or
    Docker Hub pulls if you turn them on. Credential pinning keeps that data in *your* accounts, and the model API
    guard refuses the known features that make a provider fetch a URL. What remains: the guard
-   is a list of known features, so a provider feature it doesn't know could still fetch a URL;
-   the shipped policy allows all methods and paths on `api.openai.com`; and
+   is a list of known features, so a provider feature it doesn't know could still fetch a URL
+   (on the model endpoints, the only writes the policy allows on these hosts); and
    anything your own account can do through these APIs, an injected agent can do too.
    GET-only hosts can still carry data in URLs, but only to sites whose request logs an
    attacker can't read; that is why user-content hosts are excluded.
-4. Claude's WebSearch and Codex's web search run on the providers' servers, outside the proxy.
+4. Claude's WebSearch runs on Anthropic's servers, outside the proxy: the queries (which the
+   agent writes) reach the search provider. Codex's web search is refused (see the policy table).
 5. Tools that pin certificates or ignore proxy env vars will fail (visibly, as `tls_failed`
    records) rather than bypass the log.
 6. Company device monitoring still sees this traffic: Docker Desktop's (and Colima's) traffic

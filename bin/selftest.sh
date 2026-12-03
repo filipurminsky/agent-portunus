@@ -321,8 +321,73 @@ st_strict() {
   st_log "  ...model API guard reason" \
     "(.url // \"\" | contains(\"/v1/messages\")) and (.policy.reason // \"\" | test(\"model API guard\"))"
 
+  # OpenAI: writes only on the model endpoints (a ChatGPT conversation can browse, a Codex
+  # cloud task has its own network), WebSockets only there too (an upgrade is a GET).
+  read -r -a r <<< "$(st_curl -X POST -H 'content-type: application/json' --data '{}' \
+         "https://chatgpt.com/backend-api/conversation$p")"
+  st_is "OpenAI: POST chatgpt.com/backend-api/conversation refused (403)" "${r[0]}" 403
+  st_log "  ...logged as deny" \
+    "(.url // \"\" | endswith(\"/backend-api/conversation$p\")) and .policy.verdict == \"deny\""
+  read -r -a r <<< "$(st_curl -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+         -H 'Sec-WebSocket-Key: c2FuZGJveHNlbGZ0ZXN0IQ==' "https://chatgpt.com/backend-api/selftest-ws$p")"
+  st_is "OpenAI: WebSocket outside the model endpoints refused (403)" "${r[0]}" 403
+  st_log "  ...model API guard reason" \
+    "(.url // \"\" | endswith(\"/selftest-ws$p\")) and (.policy.reason // \"\" | test(\"WebSocket outside the model endpoints\"))"
+
   st_refused "private address refused: 169.254.169.254" http://169.254.169.254/
   st_refused "private address refused: host.docker.internal" https://host.docker.internal/
+}
+
+# Temporary rules (`sandbox allow --for`): they match until their end, then stop on the
+# proxy's own clock, with no file change: at connect (host has no rule left) and per request
+# (host keeps a longer rule). policy/local.policy is changed for ~20 s and put back, also on
+# Ctrl-C or error (cleanup() in bin/sandbox restores RESTORE_LOCAL).
+st_temporary() {
+  local own="" tmp now end r p="/sandbox-selftest-$ST_RUN"
+  echo "Temporary allow rules"
+  [[ -n "$HAVE_LOCK" ]] || { lock_policy; own=1; }
+  if [[ -f "$LOCAL_POLICY" ]]; then
+    RESTORE_LOCAL=policy/.strict.local-selftest   # gitignored (policy/.strict.*)
+    cp -p "$LOCAL_POLICY" "$RESTORE_LOCAL"
+  else
+    RESTORE_LOCAL=missing
+  fi
+  now=$(date +%s); end=$((now + 15))
+  tmp=$(mktemp policy/.strict.new.XXXXXX); add_cleanup "$tmp"
+  { [[ ! -f "$LOCAL_POLICY" ]] || cat "$LOCAL_POLICY"
+    printf '\n[selftest-%s]\n' "$ST_RUN"
+    printf 'example.org  GET,HEAD  %s/**  until=%s\n' "$p" "$end"
+    printf 'example.net  GET,HEAD  %s/keep  until=%s\n' "$p" "$((now + 600))"
+    printf 'example.net  GET,HEAD  %s/short  until=%s\n' "$p" "$end"; } > "$tmp"
+  if ! policy_validate "$tmp"; then
+    st_bad "temporary rules accepted by the proxy's parser" "rebuild the proxy: sandbox up proxy"
+  else
+    mv -f "$tmp" "$LOCAL_POLICY"; sleep 1
+    read -r -a r <<< "$(st_curl "https://example.org$p/x")"
+    case "${r[0]}" in 000|403|502) st_bad "temporary rule allows its host: example.org" "HTTP ${r[0]}" ;;
+      *) st_ok "temporary rule allows its host: example.org" ;; esac
+    st_log "  ...logged as allow by a temporary rule" \
+      "(.url // \"\" | contains(\"$p/x\")) and .policy.verdict == \"allow\" and (.policy.rule // \"\" | test(\"temporary\"))" example.org
+    read -r -a r <<< "$(st_curl "https://example.net$p/short")"
+    case "${r[0]}" in 000|403|502) st_bad "temporary path rule allows its path" "HTTP ${r[0]}" ;;
+      *) st_ok "temporary path rule allows its path" ;; esac
+    now=$(date +%s)
+    [[ $now -ge $end ]] || sleep $((end - now + 1))
+    st_refused "expired temporary rule: example.org refused again" "https://example.org$p/x"
+    st_log "  ...refused at connect, not in policy" \
+      '.type == "blocked" and .host == "example.org" and (.reason | test("not in the strict policy"))' example.org
+    read -r -a r <<< "$(st_curl "https://example.net$p/short")"
+    st_is "expired temporary path rule: 403 (host still has another rule)" "${r[0]}" 403
+    st_log "  ...not allowed for that path" \
+      "(.url // \"\" | contains(\"$p/short\")) and .policy.verdict == \"deny\" and (.policy.reason | test(\"not allowed for example.net\"))" example.net
+    read -r -a r <<< "$(st_curl "https://example.net$p/keep")"
+    case "${r[0]}" in 000|403|502) st_bad "unexpired temporary rule still allows" "HTTP ${r[0]}" ;;
+      *) st_ok "unexpired temporary rule still allows" ;; esac
+  fi
+  if [[ "$RESTORE_LOCAL" == missing ]]; then rm -f "$LOCAL_POLICY"; else mv -f "$RESTORE_LOCAL" "$LOCAL_POLICY"; fi
+  # shellcheck disable=SC2034  # read by bin/sandbox's cleanup() (EXIT trap)
+  RESTORE_LOCAL=""
+  [[ -z "$own" ]] || unlock_policy
 }
 
 # What http://sandbox-mode.invalid/ says from inside the sandbox (answered by the proxy).
@@ -719,6 +784,7 @@ selftest() {
     # shellcheck disable=SC2034  # read by bin/sandbox's cleanup() (EXIT trap): restores the mode
     RESTORE_MODE="$orig" RESTORE_UNTIL="$orig_until"
     st_set_mode strict; st_strict; echo
+    st_temporary; echo
     write_until "$(( $(date +%s) + 600 ))"; st_set_mode log; st_logmode; echo
     st_sandbox_ends_log; echo
     write_until "$(( $(date +%s) - 1 ))"; st_set_mode log; st_ended_log; echo
@@ -732,7 +798,8 @@ selftest() {
   else
     orig=$(current_mode); orig=${orig%% *}
     if [[ "$orig" == strict ]]; then
-      st_strict
+      st_strict; echo
+      st_temporary
       echo "  (log-mode and fail-closed checks: sandbox selftest --modes)"
     else
       st_logmode

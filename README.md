@@ -82,11 +82,11 @@ with its path and use its directory name in the commands below.
 
 ```sh
 sandbox in ~/git/repo
-sandbox shell
+cd ~/git/repo && sandbox shell --repo   # tmux window in /workspace/repo
 ```
 
-In the **sandbox**, run `cd /workspace/repo`, start `claude` or `codex`, and
-commit the changes you want to bring back. Exit the CLI and shell.
+In the **sandbox**, start `claude` or `codex` and commit the changes you want to bring
+back. Exit the CLI and shell. (Plain `sandbox shell` opens `/workspace`.)
 
 On the **host**, bring the commits out and run the review command it prints.
 Inspect the changes, including CI and build scripts, before merging or pushing.

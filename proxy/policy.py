@@ -10,6 +10,10 @@ HOST       exact hostname ("github.com" does NOT include subdomains),
 METHODS    comma list (GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS) or "*" for any
 PATH_GLOB  matched against the percent-decoded path without query string;
            "*" matches within one path segment, "**" across segments; default "/**"
+until=N    optional, anywhere after METHODS: the rule is a temporary one and stops matching
+           at epoch second N, on the proxy's clock, checked on every request (`sandbox allow
+           --for 30m`). N more than 7 days ahead when the file is read is an error; a rule
+           that has expired is kept but never matches.
 
 A request is allowed when any enabled rule for its host matches its method and path.
 Everything else is denied.
@@ -22,6 +26,9 @@ affects rules in the same file.
 CLI:
     python3 policy.py --check FILE [FILE...]
     python3 policy.py --test FILE [FILE...] METHOD URL
+    python3 policy.py --temporary FILE [FILE...]
+                                      temporary rules still in force, one per line:
+                                      "HOST METHODS GLOBS<TAB>SECONDS LEFT"
     python3 policy.py --mode FILE [ENDED]
                                       effective mode of a policy/mode file (with its sibling
                                       mode-until): prints "log<TAB>ends in N min" (or "no end"),
@@ -46,6 +53,8 @@ MODES = ("log", "strict")
 # end, an explicit choice). Missing, malformed, past, or more than UNTIL_MAX ahead -> strict.
 UNTIL_NAME = "mode-until"
 UNTIL_MAX = 7 * 86400
+# A temporary rule's "until=EPOCH" token (sandbox allow --for), same 7-day cap.
+_RULE_UNTIL_RE = re.compile(r"until=([0-9]{1,12})")
 
 _HOST_RE = re.compile(r"(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
 _GROUP_RE = re.compile(r"\[([A-Za-z0-9_.-]+)\](?:\s+(on|off))?")
@@ -91,6 +100,10 @@ class Rule:
     globs: tuple[str, ...]
     regexes: tuple[re.Pattern, ...]
     source: str = ""   # file name, for verdict reasons when several files are merged
+    until: int | None = None   # temporary rule: matches only before this epoch second
+
+    def active(self, now: float) -> bool:
+        return self.until is None or now < self.until
 
     def host_matches(self, host: str) -> bool:
         if self.host.startswith("*."):
@@ -102,8 +115,10 @@ class Rule:
         return f"{m} {' '.join(self.globs)}"
 
 
-def parse(text: str, source: str = "") -> tuple[list[Rule], list[str], dict[str, bool]]:
+def parse(text: str, source: str = "", now: float | None = None,
+          ) -> tuple[list[Rule], list[str], dict[str, bool]]:
     """Returns (enabled rules, errors, {group: enabled})."""
+    now = time.time() if now is None else now
     rules: list[Rule] = []
     errors: list[str] = []
     groups: dict[str, bool] = {}
@@ -124,7 +139,19 @@ def parse(text: str, source: str = "") -> tuple[list[Rule], list[str], dict[str,
         if len(parts) < 2:
             errors.append(f"line {n}: expected 'HOST METHODS [PATHS...]', got {line!r}")
             continue
-        host, methods_s, globs = norm_host(parts[0]), parts[1], parts[2:] or ["/**"]
+        host, methods_s, rest = norm_host(parts[0]), parts[1], parts[2:]
+        until_tokens = [t for t in rest if t.startswith("until=")]
+        globs = [t for t in rest if not t.startswith("until=")] or ["/**"]
+        until = None
+        if until_tokens:
+            m = _RULE_UNTIL_RE.fullmatch(until_tokens[0])
+            if len(until_tokens) > 1 or not m:
+                errors.append(f"line {n}: expected one until=EPOCH_SECONDS, got {until_tokens}")
+                continue
+            until = int(m.group(1))
+            if until > now + UNTIL_MAX:
+                errors.append(f"line {n}: until={until} is more than 7 days ahead")
+                continue
         if not _HOST_RE.fullmatch(host) or host.rsplit(".", 1)[-1].isdigit():
             errors.append(f"line {n}: invalid host {parts[0]!r} (hostnames only, no IPs)")
             continue
@@ -144,7 +171,7 @@ def parse(text: str, source: str = "") -> tuple[list[Rule], list[str], dict[str,
         groups.setdefault(group, enabled)
         if enabled:
             rules.append(Rule(group, n, host, methods, tuple(globs),
-                              tuple(glob_to_regex(g) for g in globs), source))
+                              tuple(glob_to_regex(g) for g in globs), source, until))
     return rules, errors, groups
 
 
@@ -153,18 +180,30 @@ class Policy:
         self.rules = rules or []
         self.groups = groups or {}
 
-    def rules_for(self, host: str) -> list[Rule]:
-        host = norm_host(host)
-        return [r for r in self.rules if r.host_matches(host)]
+    def rules_for(self, host: str, now: float | None = None) -> list[Rule]:
+        """The host's rules in force now: temporary rules drop out when they expire, on
+        this (the proxy's) clock, without any file change."""
+        host, now = norm_host(host), time.time() if now is None else now
+        return [r for r in self.rules if r.host_matches(host) and r.active(now)]
 
-    def host_known(self, host: str) -> bool:
-        return bool(self.rules_for(host))
+    def host_known(self, host: str, now: float | None = None) -> bool:
+        return bool(self.rules_for(host, now))
 
-    def check(self, host: str, method: str, path: str) -> tuple[bool, str]:
+    def temporary(self, now: float | None = None) -> list[tuple[Rule, int]]:
+        """Temporary rules still in force, with the seconds left."""
+        now = time.time() if now is None else now
+        return [(r, int(r.until - now)) for r in self.rules
+                if r.until is not None and r.active(now)]
+
+    def check(self, host: str, method: str, path: str,
+              now: float | None = None) -> tuple[bool, str]:
         host, method = norm_host(host), method.upper()
-        rules = self.rules_for(host)
+        now = time.time() if now is None else now
+        rules = self.rules_for(host, now)
         if not rules:
-            return False, f"host {host} is not in the strict policy"
+            expired = any(r.host_matches(host) for r in self.rules)
+            return False, (f"host {host} is not in the strict policy"
+                           + (" (its temporary rule expired)" if expired else ""))
         p = norm_path(path)
         if p is None:
             # Query dropped: the reason is logged and a query may carry credentials.
@@ -173,9 +212,14 @@ class Policy:
             if r.methods is not None and method not in r.methods:
                 continue
             if any(rx.match(p) for rx in r.regexes):
-                return True, f"[{r.group}] {r.source + ' ' if r.source else ''}line {r.line}"
+                left = "" if r.until is None else f", temporary: {_minutes(r.until - now)} left"
+                return True, f"[{r.group}] {r.source + ' ' if r.source else ''}line {r.line}{left}"
         allowed = "; ".join(r.describe() for r in rules)
         return False, f"{method} {p} not allowed for {host} (allowed: {allowed})"
+
+
+def _minutes(seconds: float) -> str:
+    return f"{max(1, round(seconds / 60))} min"
 
 
 def _fingerprint(st: os.stat_result) -> tuple:
@@ -489,6 +533,11 @@ def _cli(argv: list[str]) -> int:
         ok, reason = Policy(rules, groups).check(u.hostname or "", argv[2], path)
         print(f"{'ALLOW' if ok else 'DENY '} {reason}")
         return 0 if ok else 2
+    if len(argv) >= 2 and argv[0] == "--temporary":
+        rules, errors, groups = _parse_files(argv[1:])
+        for r, left in Policy(rules, groups).temporary():
+            print(f"{r.host} {r.describe()}\t{left}")
+        return 0
     if len(argv) in (2, 3) and argv[0] == "--mode":
         mode, reason = read_mode(argv[1], ended_path=argv[2] if len(argv) == 3 else None)
         if mode == "log":

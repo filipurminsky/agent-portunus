@@ -77,13 +77,15 @@ services:
       https_proxy: http://proxy:8080
       NO_PROXY: localhost,127.0.0.1
       no_proxy: localhost,127.0.0.1
+      SANDBOX_WORKSPACE: ${SANDBOX_WORKSPACE:-volume}
       TERM: ${TERM:-xterm-256color}
       # Telemetry is denied by the policy anyway; these stop the attempts (log noise).
       DISABLE_ERROR_REPORTING: "1"   # Claude Code error reports
       NEXT_TELEMETRY_DISABLED: "1"   # Next.js
       COLORTERM: truecolor
     volumes:
-      - ${SANDBOX_DIR:-${HOME}/sandbox}:/workspace
+      # Named volume by default; the wrapper selects an absolute path only in bind mode.
+      - ${SANDBOX_WORKSPACE_SOURCE:-workspace}:/workspace
       - ./ca/mitmproxy-ca-cert.pem:/run/mitm-ca.pem:ro
       # Host dotfiles, read-only; copied into a writable home on start.
       - ${HOME}/.config/nvim:/host-config/nvim:ro
@@ -113,6 +115,7 @@ networks:
   egress: {}
 
 volumes:
+  workspace:
   claude-home:
   codex-home:
   nvim-data:

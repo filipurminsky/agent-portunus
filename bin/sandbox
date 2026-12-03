@@ -230,17 +230,27 @@ compose() {
   # Never silently exec into an old host-mounted container after changing the
   # workspace setting. 'up' reconciles the mount; 'down' always remains available.
   if [[ "${1:-}" == exec ]]; then
-    local id actual expected
-    id=$(docker compose "${files[@]}" ps -q --status running sandbox) || return 1
-    if [[ -n "$id" ]]; then
-      actual=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Type}}:{{.Name}}{{end}}{{end}}' "$id") || return 1
-      expected=bind:
-      [[ "$SANDBOX_WORKSPACE" != volume ]] || expected="volume:${PROJECT}_workspace"
-      [[ "$actual" == "$expected" ]] || die "Running workspace ($actual) differs from SANDBOX_WORKSPACE=$SANDBOX_WORKSPACE. Run sandbox down; sandbox up (restart the Colima VM if its mounts changed)."
-    fi
+    local id actual expected service
+    expected="bind:$SANDBOX_DIR:true"
+    [[ "$SANDBOX_WORKSPACE" != volume ]] || expected="volume:${PROJECT}_workspace:true"
+    for service in sandbox docker; do
+      [[ "$service" != docker || "$DIND" == 1 ]] || continue
+      id=$(docker compose "${files[@]}" ps -q --status running "$service") || return 1
+      [[ -n "$id" ]] || continue
+      actual=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Type}}:{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}:{{.RW}}{{end}}{{end}}' "$id") || return 1
+      [[ "$actual" == "$expected" ]] || die "Running $service workspace ($actual) differs from $expected. Run sandbox down; sandbox up (restart the Colima VM if its mounts changed)."
+    done
   fi
-  if [[ "${1:-}" == up && "${DOCKER_CONTEXT:-}" == "$VM_CONTEXT" && "$(uname -s)" == Darwin ]]; then
-    vm_check_mounts || die "VM mounts changed. Run sandbox down; sandbox vm stop; sandbox vm start; sandbox up."
+  if [[ "${1:-}" == up ]]; then
+    if [[ "$SANDBOX_WORKSPACE" == volume ]]; then
+      local volume_config
+      if volume_config=$(docker volume inspect -f '{{.Driver}}:{{len .Options}}' "${PROJECT}_workspace" 2>/dev/null); then
+        [[ "$volume_config" == local:0 ]] || die "Workspace volume is not daemon-local (driver/options: $volume_config). Use a new project or inspect the volume before proceeding."
+      fi
+    fi
+    if [[ "${DOCKER_CONTEXT:-}" == "$VM_CONTEXT" && "$(uname -s)" == Darwin ]]; then
+      vm_check_mounts || die "VM mounts changed. Run sandbox down; sandbox vm stop; sandbox vm start; sandbox up."
+    fi
   fi
   docker compose "${files[@]}" "$@"
 }
@@ -474,12 +484,16 @@ pins_cmd() {
   esac
 }
 
-# Run proxy/policy.py with the same Python the proxy uses.
+# Run proxy/policy.py with the same Python the proxy uses. Use the host
+# file owner's UID/GID, just like the running proxy after it drops privileges.
+# An exec as the container's initial user need not have DAC_OVERRIDE, so it
+# may not be able to read a 0600 candidate (or local.policy) on Linux.
 policy_py() {
   if [[ -n "$(compose ps -q --status running proxy 2>/dev/null)" ]]; then
-    compose exec -T proxy python3 /addon/policy.py "$@"
+    compose exec -T -u "$USER_UID:$USER_GID" proxy python3 /addon/policy.py "$@"
   else
-    docker run --rm -v "$ROOT/proxy:/addon:ro" -v "$ROOT/policy:/policy:ro" \
+    docker run --rm --user "$USER_UID:$USER_GID" \
+      -v "$ROOT/proxy:/addon:ro" -v "$ROOT/policy:/policy:ro" \
       --entrypoint python3 "$MITM_IMAGE" /addon/policy.py "$@"
   fi
 }

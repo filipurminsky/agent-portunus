@@ -291,11 +291,15 @@ st_dind() {
 
 st_strict() {
   local r p="/sandbox-selftest-$ST_RUN"
+  # A pinned public file gives anonymous CI runners a 200 without using GitHub's REST API quota.
+  local allowed_url="https://raw.githubusercontent.com/filipurminsky/agent-portunus/c686b9c22ce3099c2c8254455cb96dfc1be48214/README.md"
   echo "Strict mode"
   st_is "the proxy tells the agent the mode (http://sandbox-mode.invalid/)" "$(st_mode_endpoint)" strict
-  read -r -a r <<< "$(st_curl https://api.github.com/zen)"
-  st_is "allowed: GET https://api.github.com/zen" "${r[0]}" 200
-  st_log "  ...logged as allow" '.type == "http" and .host == "api.github.com" and .policy.verdict == "allow"'
+  read -r -a r <<< "$(st_curl "$allowed_url")"
+  st_is "allowed: GET $allowed_url" "${r[*]}" "200 0"
+  st_log "  ...logged as allow" \
+    ".type == \"http\" and .method == \"GET\" and .url == \"$allowed_url\" and .status == 200 and .policy.mode == \"strict\" and .policy.verdict == \"allow\"" \
+    raw.githubusercontent.com
 
   st_refused "host not in policy: example.com" https://example.com/
   st_log "  ...refused at connect, not in policy" \

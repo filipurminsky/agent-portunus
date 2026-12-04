@@ -295,6 +295,7 @@ st_strict() {
   local allowed_url="https://raw.githubusercontent.com/filipurminsky/agent-portunus/c686b9c22ce3099c2c8254455cb96dfc1be48214/README.md"
   echo "Strict mode"
   st_is "the proxy tells the agent the mode (http://sandbox-mode.invalid/)" "$(st_mode_endpoint)" strict
+  st_policy_endpoint
   read -r -a r <<< "$(st_curl "$allowed_url")"
   st_is "allowed: GET $allowed_url" "${r[*]}" "200 0"
   st_log "  ...logged as allow" \
@@ -416,6 +417,28 @@ st_temporary() {
 # What http://sandbox-mode.invalid/ says from inside the sandbox (answered by the proxy).
 st_mode_endpoint() {
   compose exec -T -u agent sandbox curl -s -m 10 http://sandbox-mode.invalid/ </dev/null 2>/dev/null | cut -d, -f1
+}
+
+# The agent can read the rules in force and ask for one verdict (read-only, answered by the
+# proxy without any upstream connection); anything else there stays 403.
+st_policy_endpoint() {
+  local out
+  out=$(compose exec -T -u agent sandbox curl -s -m 10 http://sandbox-mode.invalid/policy </dev/null 2>/dev/null || true)
+  st_is "GET /policy lists the shipped rules (api.anthropic.com)" \
+    "$(grep -c '^api\.anthropic\.com GET,HEAD /\*\*$' <<<"$out")" 1
+  st_is "  ...starts with the mode" "${out%%$'\n'*}" "# mode: strict"
+  st_is "  ...copies no comments from the files" "$(grep -c '^# Strict egress policy' <<<"$out")" 0
+  out=$(compose exec -T -u agent sandbox curl -s -m 10 -G -d method=POST \
+    --data-urlencode url=https://github.com/o/r/git-receive-pack \
+    http://sandbox-mode.invalid/check </dev/null 2>/dev/null || true)
+  st_is "GET /check: a git push to github.com is denied" "${out%% *}" deny
+  out=$(compose exec -T -u agent sandbox curl -s -m 10 -o /dev/null -w '%{http_code}' \
+    'http://sandbox-mode.invalid/check?method=GET' </dev/null 2>/dev/null || true)
+  st_is "GET /check without a url: 400" "$out" 400
+  out=$(compose exec -T -u agent sandbox curl -s -m 10 -o /dev/null -w '%{http_code}' \
+    -X POST http://sandbox-mode.invalid/policy </dev/null 2>/dev/null || true)
+  st_is "POST /policy: 403" "$out" 403
+  st_log "  ...logged as blocked" '.type == "blocked" and .host == "sandbox-mode.invalid" and .path == "/policy"'
 }
 
 st_logmode() {

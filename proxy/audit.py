@@ -158,16 +158,24 @@ UPLOADS = uploads.UploadLimit.from_env(os.path.join(STATE_DIR, "uploads.sqlite3"
 # mode, so the agent can say so when log mode is on (sandbox/agent-instructions.md). Nothing it
 # couldn't find out by trying a host; .invalid never resolves, so no one else can answer.
 # POST /strict ends log mode early. Nothing there can turn log mode on: that stays on the host.
+# Read-only: GET /policy (the rules in force, no file comments) and GET /check?method=&url=
+# (strict verdict for one request, from the policy alone), so the agent can look before it tries.
 MODE_HOST = "sandbox-mode.invalid"
 
 
 def _mode_endpoint(flow: http.HTTPFlow) -> None:
     req = flow.request
-    path = req.path.split("?", 1)[0]
+    path, _, query = req.path.partition("?")
     status = 200
     if req.method in ("GET", "HEAD") and path == "/":
         flow.metadata["audit_skip"] = True
         text = MODE.describe()
+    elif req.method in ("GET", "HEAD") and path == "/policy":
+        flow.metadata["audit_skip"] = True   # reads, not egress (like GET /)
+        text = POLICY.get().render(mode=MODE.describe()).rstrip("\n")
+    elif req.method in ("GET", "HEAD") and path == "/check":
+        flow.metadata["audit_skip"] = True
+        status, text = _check_endpoint(query)
     elif req.method == "POST" and path == "/strict":
         changed, err = MODE.end_log()
         text = "strict" + (" (log mode ended)" if changed and not err else "")
@@ -180,7 +188,9 @@ def _mode_endpoint(flow: http.HTTPFlow) -> None:
             flow.metadata["audit_skip"] = True
     else:
         status = 403
-        text = 'blocked by sandbox: only "strict" can be set from the sandbox (POST /strict); log mode is switched on the host'
+        text = ('blocked by sandbox: only "strict" can be set from the sandbox (POST /strict); log mode'
+                ' is switched on the host. Read-only: GET / (mode), GET /policy (rules),'
+                ' GET /check?method=METHOD&url=URL')
         _write({"ts": _ts(), "type": "blocked", "host": MODE_HOST, "method": req.method,
                 "path": path[:120], "reason": "mode endpoint: only POST /strict is allowed",
                 "mode": MODE.get()})
@@ -189,6 +199,22 @@ def _mode_endpoint(flow: http.HTTPFlow) -> None:
         status, f"{text}\n".encode(),
         {"content-type": "text/plain; charset=utf-8", "cache-control": "no-store",
          **({"x-sandbox-policy": "deny"} if status == 403 else {})})
+
+
+CHECK_REPLY_MAX = 4096
+
+
+def _check_endpoint(query: str) -> tuple[int, str]:
+    """GET /check?method=M&url=U: the strict-mode verdict for one request, from the policy
+    alone (policy.Policy.check_url: no DNS, no upstream connection). One line."""
+    parsed = pol.parse_check_query(query)
+    ok, reason = (None, "") if parsed is None else POLICY.get().check_url(*parsed)
+    if ok is None:
+        return 400, (f"bad request: {reason}; " if reason else "bad request; ") + pol.CHECK_USAGE
+    text = (f"{'allow' if ok else 'deny'} {reason} (strict-mode verdict; mode now: {MODE.describe()};"
+            " private addresses, pinned credentials and the model API guard are checked on the"
+            " real request)")
+    return 200, text[:CHECK_REPLY_MAX]
 
 
 def _headers(h) -> dict:

@@ -1108,23 +1108,20 @@ sandbox_shell() {
     *) die "$usage" ;;
   esac
   running || { init; compose up -d --build --wait --remove-orphans; }
-  if [[ -z "$r" ]]; then
-    compose exec -e TERM="${TERM:-xterm-256color}" -u agent -w /workspace sandbox tmux new -A -s main
-    return
-  fi
-  if ! compose exec -T -u agent sandbox test -d "/workspace/$r/.git" </dev/null 2>/dev/null; then
+  if [[ -n "$r" ]] && ! compose exec -T -u agent sandbox test -d "/workspace/$r/.git" </dev/null 2>/dev/null; then
     echo "$HOST_CLONE is recorded as /workspace/$r, but there is no repository there now. Import it again:" >&2
     echo >&2
     if [[ "$r" == */* ]]; then echo "  sandbox in --as ${r##*/} $(shq "$HOST_CLONE")" >&2
     else echo "  sandbox in $(shq "$HOST_CLONE")" >&2; fi
     return 1
   fi
-  echo "Opening /workspace/$r in tmux session main."
-  # A new window in the running session (it becomes the current one), then attach; with no
-  # session yet, the session's first window starts there.
-  compose exec -e TERM="${TERM:-xterm-256color}" -u agent -w "/workspace/$r" sandbox sh -c '
-    if tmux has-session -t main 2>/dev/null; then tmux new-window -t main: -c "$1" -n "$2"; fi
-    exec tmux new -A -s main -c "$1"' _ "/workspace/$r" "${r##*/}"
+  [[ -z "$r" ]] || echo "Opening /workspace/$r in tmux session main."
+  compose exec -e TERM="${TERM:-xterm-256color}" -u agent -w "/workspace${r:+/$r}" sandbox sh -c '
+    # Some host terminals (e.g. Ghostty) have no terminfo entry in the image.
+    tput clear >/dev/null 2>&1 || export TERM=xterm-256color
+    if [ -z "$1" ]; then exec tmux new -A -s main; fi
+    if tmux has-session -t main 2>/dev/null; then tmux new-window -t main: -c "$PWD" -n "${1##*/}"; fi
+    exec tmux new -A -s main -c "$PWD"' _ "$r"
 }
 
 # The default branch of remote R in clone C: what refs/remotes/R/HEAD points to, else main.

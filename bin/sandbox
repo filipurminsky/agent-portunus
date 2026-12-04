@@ -62,10 +62,13 @@ SYSBOX_SHA256_ARM64=04ca894ae0b53f0fa54eaacc173ce40363c9a95ea5450f773716a84ef650
 die() { echo "$*" >&2; exit 1; }
 
 # Temp files / lock removed on every exit path. Newline-separated (paths may contain spaces).
-CLEANUP="" HAVE_LOCK="" RESTORE_MODE="" RESTORE_UNTIL="" RESTORE_LOCAL=""
+# KILL_PIDS: background helpers (sandbox approve), stopped before their files are removed.
+CLEANUP="" HAVE_LOCK="" RESTORE_MODE="" RESTORE_UNTIL="" RESTORE_LOCAL="" KILL_PIDS=""
 add_cleanup() { CLEANUP="$CLEANUP"$'\n'"$1"; }
 cleanup() {
   local f IFS=$'\n'; set -f
+  for f in $KILL_PIDS; do [[ -z "$f" ]] || kill "$f" 2>/dev/null || true; done
+  for f in $KILL_PIDS; do [[ -z "$f" ]] || wait "$f" 2>/dev/null || true; done
   for f in $CLEANUP; do [[ -n "$f" ]] && rm -rf "$f"; done
   if [[ -n "$RESTORE_MODE" ]]; then   # `selftest --modes` interrupted: put the mode back
     [[ -z "$RESTORE_UNTIL" ]] || { printf '%s\n' "$RESTORE_UNTIL" > policy/.mode-until.tmp \
@@ -653,9 +656,17 @@ policy_install() {
 }
 
 in_local() { [[ -f "$LOCAL_POLICY" ]] && awk -v h="$1" '$1==h {f=1} END{exit !f}' "$LOCAL_POLICY"; }
-# A rule for HOST in local.policy without until= (i.e. not a temporary one).
-in_local_permanent() {
-  [[ -f "$LOCAL_POLICY" ]] && awk -v h="$1" '$1==h { l=$0; sub(/#.*/, "", l); if (l !~ /(^|[ \t])until=/) f=1 } END{exit !f}' "$LOCAL_POLICY"
+# in_local_same HOST METHODS [PATHS]: a permanent rule (no until=) for HOST in local.policy
+# with exactly these methods and path globs (none = /**): adding it again changes nothing.
+# Another rule for the same host (other methods or paths) is added next to it.
+in_local_same() {
+  [[ -f "$LOCAL_POLICY" ]] || return 1
+  awk -v h="$1" -v want="$2 ${3:-/**}" '$1==h {
+    l = $0; sub(/#.*/, "", l); if (l ~ /(^|[ \t])until=/) next
+    n = split(l, f, /[ \t]+/); s = ""; k = 0
+    for (i = 1; i <= n; i++) { if (f[i] == "") continue; k++; if (k > 1) s = s (k > 2 ? " " : "") f[i] }
+    if (k == 2) s = s " /**"
+    if (s == want) found = 1 } END{exit !found}' "$LOCAL_POLICY"
 }
 
 # local.policy without the temporary rules that have expired (host clock; the proxy stops
@@ -710,9 +721,9 @@ allow_host() {
     [[ "$p" == /* ]] || { echo "Path globs start with '/': $p" >&2; return 1; }
   done
   lock_policy
-  if in_local_permanent "$host"; then
-    echo "$host is already in $LOCAL_POLICY:"; awk -v h="$host" '$1==h' "$LOCAL_POLICY"
-    [[ -z "$until" ]] || echo "(a temporary rule adds nothing to a permanent one: sandbox unallow $host first)"
+  if in_local_same "$host" "$methods" "$paths"; then
+    echo "$host $methods ${paths:-/**} is already in $LOCAL_POLICY:"; awk -v h="$host" '$1==h' "$LOCAL_POLICY"
+    [[ -z "$until" ]] || echo "(a temporary rule adds nothing to the same permanent one: sandbox unallow $host first)"
     return 0
   fi
   [[ "$methods" == "*" ]] && echo "Warning: '*' lets the agent send data to $host (POST/PUT...)." >&2
@@ -745,6 +756,181 @@ unallow_host() {
   policy_tmp
   local_pruned | awk -v h="$host" '$1!=h' > "$TMP"
   policy_install "$TMP" && echo "Removed $host from $LOCAL_POLICY."
+}
+
+# proxy/approve.py (rule proposals for denied --pick / approve; stdin passes through): the
+# host's python3, else the proxy image with the checkout's proxy/ and policy/ read-only.
+approve_py() {
+  if host_python -c '' 2>/dev/null; then
+    host_python "$ROOT/proxy/approve.py" --policy-dir "$ROOT/policy" "$@"
+  else
+    docker run --rm -i --user "$USER_UID:$USER_GID" \
+      -v "$ROOT/proxy:/addon:ro" -v "$ROOT/policy:/policy:ro" \
+      --entrypoint python3 "$MITM_IMAGE" -I /addon/approve.py --policy-dir /policy "$@"
+  fi
+}
+
+# allow_rule DURATION|"" 'HOST METHODS [GLOB...]': the rule through allow_host (validation,
+# lock, atomic write), in a subshell, because allow_host keeps the policy lock until its
+# process exits. "" = permanent.
+allow_rule() {
+  local dur="$1" words=()
+  read -r -a words <<<"$2"   # word split, no pathname expansion: globs stay as typed
+  [[ ${#words[@]} -ge 1 ]] || return 1
+  ( CLEANUP="" HAVE_LOCK="" KILL_PIDS="" RESTORE_MODE="" RESTORE_LOCAL=""
+    trap cleanup EXIT
+    if [[ -n "$dur" ]]; then allow_host --for "$dur" "${words[@]}"; else allow_host "${words[@]}"; fi )
+}
+
+# A controlling terminal to ask on (prompts read /dev/tty, not stdin).
+have_tty() { { : </dev/tty; } 2>/dev/null; }
+
+is_write_rule() { [[ " $1 " != *" GET,HEAD "* && " $1 " != *" GET "* && " $1 " != *" HEAD "* ]]; }
+
+# denied --pick [N]: refusals in the last N log lines a rule could fix, numbered, each with
+# the narrowest rule (proxy/approve.py); you pick some and a duration, and they go through
+# allow. Agent-chosen text (hosts, paths) is sanitized; rules are validated before writing.
+denied_pick() {
+  local n="${1:-5000}" out i=0 kind cnt ts rule host ex reason note picks p dur="" rules=() unfix=""
+  [[ "$n" =~ ^[0-9]+$ ]] || die "usage: sandbox denied --pick [N]"
+  touch logs/http-audit.jsonl
+  out=$(tail -n "$n" logs/http-audit.jsonl | approve_py --pick) \
+    || die "Could not read the refusals (proxy/approve.py needs python3 on the host, or Docker)."
+  out=$(printf '%s\n' "$out" | sanitize)
+  while IFS=$'\t' read -r kind cnt ts rule host ex reason note; do
+    case "$kind" in
+      F) i=$((i + 1)); rules[$i]="$rule"
+         [[ $i -eq 1 ]] && printf 'Refused, and a rule would fix it (newest first; the narrowest rule):\n'
+         printf '%3d) %-48s %sx, last %s: %s\n' "$i" "$rule" "$cnt" "${ts#*T}" "$ex" | cut -c 1-200
+         if is_write_rule "$rule"; then echo "       a write: only if the task must send data there"; fi
+         [[ -z "$note" ]] || echo "       ($note)" ;;
+      U) unfix+="  $host  $ex: $reason${note:+ ($note)}"$'\n' ;;
+    esac
+  done <<<"$out"
+  [[ -z "$unfix" ]] || { printf '\nNot fixable by a rule (fixed network rules, pinning, model API guard, limits):\n'
+                         printf '%s' "$unfix" | cut -c 1-200; }
+  if [[ $i -eq 0 ]]; then echo "Nothing in the last $n log lines that a rule would fix."; return 0; fi
+  have_tty || die "denied --pick needs a terminal to ask."
+  echo
+  read -r -p "Allow which? (numbers, e.g. 1 3; Enter = none): " picks </dev/tty || picks=""
+  picks=${picks//,/ }
+  [[ -n "${picks// /}" ]] || { echo "Nothing allowed."; return 0; }
+  for p in $picks; do
+    [[ "$p" =~ ^[0-9]+$ && $p -ge 1 && $p -le $i ]] || die "Not a number from the list: $(printf '%s' "$p" | sanitize)"
+  done
+  read -r -p "For how long? [Enter = 30m; p = permanent; or 2h, 1d (at most 7d)]: " dur </dev/tty || dur=""
+  case "$dur" in
+    "") dur=30m ;;
+    p|permanent) dur="" ;;
+    *) log_duration "$dur" >/dev/null && [[ "$dur" != forever ]] || die "Bad duration '$(printf '%s' "$dur" | sanitize)'." ;;
+  esac
+  for p in $picks; do allow_rule "$dur" "${rules[$p]}" || echo "Not added: ${rules[$p]}" >&2; done
+}
+
+# sandbox approve: hold-and-approve (proxy/approve.py, audit.py Hold). While this runs, it
+# keeps policy/approve-window (now+30, rewritten every 10 s, removed on exit), so the proxy
+# holds requests that only a missing rule refuses, for up to APPROVE_HOLD_SECONDS, and logs
+# them as "held". Each one is shown here with the narrowest rule; an answer goes through allow.
+APPROVE_WINDOW=policy/approve-window
+APPROVE_LOCK=policy/.approve.lock
+write_approve_window() {
+  printf '%s\n' "$(( $(date +%s) + 30 ))" > policy/.approve-window.tmp \
+    && mv -f policy/.approve-window.tmp "$APPROVE_WINDOW"
+}
+
+notify() {
+  printf '\a' > /dev/tty 2>/dev/null || true
+  [[ "$(uname -s)" == Darwin ]] && command -v osascript >/dev/null 2>&1 || return 0
+  # The text is agent-controlled: only ever an argv item, never part of the script.
+  osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "sandbox"' \
+    -e 'end run' "$1" >/dev/null 2>&1 || true
+}
+
+# One held record (approve.py --propose row): ask, then allow or skip.
+approve_one() {
+  local kind="$1" rule="$2" host="$3" ex="$4" reason="$5" until="$6" start="$7" ans edit why left
+  case "$kind" in
+    A) echo "  allowed by now: $host $ex"; return 0 ;;
+    U) echo "  held, but no rule can fix it: $host $ex ($reason)"; return 0 ;;
+    F) ;;
+    *) return 0 ;;
+  esac
+  [[ "$until" =~ ^[0-9]+$ ]] || until=0
+  [[ "$start" =~ ^[0-9]+$ ]] || start=0
+  # Already answered "skip" for this rule after this request was held: don't ask again.
+  if [[ $'\n'"$APPROVE_SKIPPED" == *$'\n'"$rule"$'\t'* ]]; then
+    local s; s=$(printf '%s\n' "$APPROVE_SKIPPED" | awk -F '\t' -v r="$rule" '$1==r {t=$2} END{print t+0}')
+    if [[ $start -le $s ]]; then echo "  skipped (same rule): $host $ex"; return 0; fi
+  fi
+  notify "held: $host $ex"
+  left=$(( until - $(date +%s) ))
+  echo
+  echo "== Held: $ex on $host" | cut -c 1-200
+  echo "   $reason" | cut -c 1-200
+  if [[ $left -gt 0 ]]; then echo "   the request waits ${left}s more"
+  else echo "   no longer held (it was refused); a rule still helps the agent's retry"; fi
+  echo "   rule: $rule"
+  if is_write_rule "$rule"; then echo "   a write: only if the task must send data there"; fi
+  while :; do
+    read -r -p "   [y] allow 30 min  [p] permanently  [e] edit rule  [n/Enter] skip: " ans </dev/tty || ans=n
+    case "$ans" in
+      y|Y) allow_rule 30m "$rule" || echo "   Not added." >&2; return 0 ;;
+      p|P) allow_rule "" "$rule" || echo "   Not added." >&2; return 0 ;;
+      e|E)
+        read -r -p "   rule (HOST METHODS [PATH_GLOB...]; Enter = keep): " edit </dev/tty || edit=""
+        [[ -n "$edit" ]] || continue
+        if why=$(approve_py --check-rule "$edit" 2>&1); then rule="$edit"; echo "   rule: $(printf '%s' "$rule" | sanitize)"
+        else echo "   invalid rule: $(printf '%s' "$why" | sanitize | head -n 1)"; fi ;;
+      n|N|"")
+        APPROVE_SKIPPED+="$rule"$'\t'"$(date +%s)"$'\n'; echo "   skipped"; return 0 ;;
+    esac
+  done
+}
+
+approve_watch() {
+  local t pid vm row line
+  [[ $# -eq 0 ]] || die "usage: sandbox approve"
+  have_tty || die "sandbox approve needs a terminal (it asks before allowing anything)."
+  approve_py --check-rule "example.com GET" >/dev/null \
+    || die "Can't run proxy/approve.py (python3 on the host, or Docker for the proxy image)."
+  if ! mkdir "$APPROVE_LOCK" 2>/dev/null; then
+    pid=$(cat "$APPROVE_LOCK/pid" 2>/dev/null || true)
+    if [[ "$pid" =~ ^[0-9]+$ ]] && ps -p "$pid" >/dev/null 2>&1; then
+      die "sandbox approve is already running (pid $pid)."
+    fi
+    rm -rf "$APPROVE_LOCK"; mkdir "$APPROVE_LOCK" || die "Can't create $APPROVE_LOCK."
+  fi
+  add_cleanup "$ROOT/$APPROVE_LOCK"
+  echo $$ > "$APPROVE_LOCK/pid"
+  case "$(current_mode)" in strict*) ;; *) echo "Note: egress mode is $(current_mode). Requests are held only in strict mode." ;; esac
+  vm=$(compose exec -T proxy date +%s </dev/null 2>/dev/null || true)
+  if [[ "$vm" =~ ^[0-9]+$ ]] && (( vm - $(date +%s) > 20 || $(date +%s) - vm > 20 )); then
+    echo "Warning: the proxy's clock is $(( vm - $(date +%s) )) s off this computer's: it may see the approve window as closed (sandbox vm stop/start fixes the VM clock)." >&2
+  fi
+  touch logs/http-audit.jsonl
+  t=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-approve.XXXXXX"); add_cleanup "$t"
+  mkfifo "$t/log"
+  add_cleanup "$ROOT/$APPROVE_WINDOW"; add_cleanup "$ROOT/policy/.approve-window.tmp"
+  write_approve_window || die "Can't write $APPROVE_WINDOW."
+  # Keeps the window open while this process lives; it ends by itself if this one is killed.
+  ( while kill -0 $$ 2>/dev/null; do sleep 10; kill -0 $$ 2>/dev/null || exit 0; write_approve_window || exit 1; done ) &
+  KILL_PIDS+=$'\n'"$!"
+  tail -n 0 -F logs/http-audit.jsonl > "$t/log" 2>/dev/null &
+  KILL_PIDS+=$'\n'"$!"
+  APPROVE_SKIPPED=""
+  echo "Approve window open: in strict mode, requests that only a missing rule refuses wait up to"
+  echo "\$APPROVE_HOLD_SECONDS (default 30 s) for your answer here. Ctrl-C closes the window."
+  exec 3<"$t/log"
+  # Held requests that arrive while a question is open wait in the pipe: one at a time.
+  while IFS= read -r line <&3; do
+    [[ "$line" == *'"type": "held"'* ]] || continue
+    row=$(printf '%s\n' "$line" | approve_py --propose | sanitize | head -n 1) || continue
+    [[ -n "$row" ]] || continue
+    local kind rule host ex reason until start
+    IFS=$'\t' read -r kind rule host ex reason until start _ <<<"$row"
+    approve_one "$kind" "$rule" "$host" "$ex" "$reason" "$until" "$start"
+  done
+  die "The audit log can't be read any more; approve window closed."
 }
 
 # Strip control characters (terminal escapes) from agent-controlled text before printing it.
@@ -2073,6 +2259,14 @@ Egress policy (policy/strict.policy, shipped + policy/local.policy, yours, gitig
   policy-selftest          run the policy engine and credential-pinning tests
   denied [N]               hosts strict mode refused / would refuse, newest first, with
                            the cause and what to do (policy-test, scoped allow, login)
+  denied --pick [N]        the refusals a rule would fix, numbered, each with the narrowest
+                           rule (unknown host: GET,HEAD; else that method + path prefix);
+                           pick numbers, then 30m (default) or permanent: added like allow.
+                           What no rule fixes (ports, IPs, pinning, guard) is listed apart
+  approve                  hold-and-approve: while it runs (strict mode), a request that only
+                           a missing rule refuses waits (default 30 s) and is shown here with
+                           the narrowest rule: y = allow 30 min, p = permanently, e = edit,
+                           n = skip. Ctrl-C ends it; the sandbox can't open this itself
   allow [--for DURATION] HOST [METHODS] [PATHS...]
                            add to policy/local.policy (default GET,HEAD, all paths); live.
                            --for 30m (2h, 1d; at most 7d): a temporary rule; the proxy stops
@@ -2098,6 +2292,8 @@ Environment:
   SANDBOX_LOG_UPLOAD_MAX_KB / SANDBOX_LOG_UPLOAD_HOUR_MB
                     log mode: most sent to hosts strict would refuse, per request or
                     connection (default 1024 KiB) and per hour in total (default 16 MiB)
+  SANDBOX_APPROVE_HOLD_SECONDS=N   with up: how long sandbox approve holds a request
+                    (default 30, 1-120)
   SANDBOX_BUNDLE_MAX_MB=N   largest bundle export / out accept from the sandbox
                     (default 2048 MiB)
   SANDBOX_CLAIM=1   record this checkout as owner of existing login volumes that have no
@@ -2149,7 +2345,8 @@ case "$cmd" in
   policy-selftest) compose exec -T proxy python3 -I -B /addon/test_policy.py \
                      && compose exec -T proxy python3 -I -B -W ignore /addon/test_audit.py ;;
   selftest) . "$ROOT/bin/selftest.sh"; selftest "$@" ;;
-  denied)  denied "${1:-}" ;;
+  denied)  if [[ "${1:-}" == --pick ]]; then denied_pick "${2:-}"; else denied "${1:-}"; fi ;;
+  approve) approve_watch "$@" ;;
   allow)   allow_host "$@" ;;
   unallow) unallow_host "$@" ;;
   down)    compose down --remove-orphans ;;   # orphans: e.g. `docker` after SANDBOX_DIND=0

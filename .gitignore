@@ -10,6 +10,9 @@ policy/pin-window
 policy/mode-until
 policy/.mode-until.tmp
 policy/.pin-window.tmp
+policy/approve-window
+policy/.approve-window.tmp
+policy/.approve.lock/
 __pycache__/
 *.pyc
 .claude/settings.local.json

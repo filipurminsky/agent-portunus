@@ -149,5 +149,22 @@ explicitly asked for it.
     host runs). `autoActivate: false` (don't take over the user's Docker context),
     `portForwarder: none`, no SSH agent forwarding. A new bind mount in compose needs a
     matching `vm_mounts` entry, or it fails on Colima.
+15. **Hold-and-approve** (`approve.py`, audit.py `Hold`): a refusal may be *held* only while
+    the host-written `policy/approve-window` is open (`sandbox approve`; one epoch second;
+    missing, malformed, past or more than `WINDOW_MAX` ahead = closed; read on every check,
+    never cached), only in strict mode, and only when a policy rule could lift it: a hostname
+    on port 443 unknown to the policy (`server_connect`, before any DNS lookup), or a
+    `Policy.check` refusal of an https request on 443 whose Host matches SNI and target.
+    Never hold IP literals, other ports, plain http, raw TCP, private-address / DNS failures,
+    pin failures, model API guard denials, domain-fronting mismatches, suspicious paths, the
+    healthcheck, `sandbox-mode.invalid`, or anything in log mode. `Hold` runs before `Audit`
+    and only waits: it never sets a verdict, and `Audit` then evaluates from scratch (address
+    block, identity, pins, guard). Holds are capped (`MAX_HOLDS`, `MAX_HOLDS_PER_HOST`) and
+    time-limited (`APPROVE_HOLD_SECONDS`, clamped 1..120, invalid = default); a failure in
+    `Hold` fails closed like every hook. The proxy never writes the window or a rule
+    (`policy/` is read-only there and absent from the sandbox), so the sandbox can't approve
+    anything; rules come only from the host (`sandbox approve` / `denied --pick` use the
+    `allow` path: validation, lock, atomic write). Agent-chosen text (hosts, paths) reaches
+    the terminal only sanitized, and `osascript` gets it only as an argv item.
 
 For enforcement changes, verify as described in [testing.md](testing.md).

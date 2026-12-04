@@ -26,6 +26,9 @@ affects rules in the same file.
 CLI:
     python3 policy.py --check FILE [FILE...]
     python3 policy.py --test FILE [FILE...] METHOD URL
+                                      strict verdict (Policy.check_url, the same as GET
+                                      http://sandbox-mode.invalid/check): exit 0 ALLOW, 2 DENY,
+                                      64 bad METHOD / URL
     python3 policy.py --temporary FILE [FILE...]
                                       temporary rules still in force, one per line:
                                       "HOST METHODS GLOBS<TAB>SECONDS LEFT"
@@ -40,12 +43,13 @@ CLI:
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import sys
 import time
 from dataclasses import dataclass
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 VALID_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 MODES = ("log", "strict")
@@ -216,6 +220,108 @@ class Policy:
                 return True, f"[{r.group}] {r.source + ' ' if r.source else ''}line {r.line}{left}"
         allowed = "; ".join(r.describe() for r in rules)
         return False, f"{method} {p} not allowed for {host} (allowed: {allowed})"
+
+    def check_url(self, method: str, url: str, now: float | None = None) -> tuple[bool | None, str]:
+        """Strict-mode verdict for METHOD URL without touching the network (no DNS, no
+        connection): the scheme/port and IP-literal rules the proxy applies in strict mode,
+        then check(). Returns (True, rule) / (False, reason), or (None, why) for bad input.
+        What only the real request shows (resolved addresses, credentials, bodies) is not
+        evaluated here."""
+        method = method.upper()
+        if method not in VALID_METHODS:
+            return None, f"method must be one of {','.join(sorted(VALID_METHODS))}"
+        if not url or len(url) > CHECK_URL_MAX or not all("!" <= c <= "~" for c in url):
+            return None, (f"url must be 1-{CHECK_URL_MAX} printable ASCII characters, no spaces "
+                          "(percent-encode the rest)")
+        try:
+            u = urlsplit(url)
+            host, port = u.hostname, u.port
+        except ValueError as e:
+            return None, f"url does not parse ({e})"
+        if not u.scheme or not host:
+            return None, "url needs a scheme and a host (https://HOST/PATH)"
+        scheme = u.scheme.lower()
+        port = port if port is not None else {"https": 443, "http": 80}.get(scheme)
+        if scheme != "https" or port != 443:
+            return False, "only https on port 443 is allowed in strict mode"
+        if is_ip_literal(host):
+            return False, "IP literal destinations are not allowed in strict mode"
+        ok, why = self.check(host, method, (u.path or "/") + ("?" + u.query if u.query else ""), now)
+        # One line: the path in a reason is percent-decoded (%0a would end the line).
+        return ok, "".join(c if c.isprintable() else "?" for c in why)
+
+    def render(self, now: float | None = None, mode: str | None = None) -> str:
+        """The rules in force now, in the policy file syntax, for the agent to read
+        (GET http://sandbox-mode.invalid/policy). Only rules: no comment from the files is
+        copied (they may hold notes not meant for the agent). Rules of groups that are off
+        were never loaded; expired temporary rules are left out, the others say how long
+        they have left. Grouped by source file and group, in file order. At most RENDER_MAX
+        characters (whole lines, then a truncation note)."""
+        now = time.time() if now is None else now
+        out = []
+        if mode is not None:
+            out.append(f"# mode: {mode}")
+        out += [
+            "# Strict mode allows only these rules, only https on port 443, by hostname (no IP"
+            " literals); private addresses are always refused, and pinned-credential and"
+            " model-API-guard checks also apply.",
+            "# HOST METHODS [PATH_GLOBS]: *.example.com = any subdomain; in paths * = one"
+            " segment, ** = any; default /**. Check one: GET /check?method=GET&url=https://HOST/PATH",
+        ]
+        where: tuple[str, str] | None = None
+        for r in self.rules:
+            if not r.active(now):
+                continue
+            if where is None or r.source != where[0]:
+                out += ["", f"# from {r.source}"] if r.source else [""]
+            if (r.source, r.group) != where:
+                out.append(f"[{r.group}]")
+                where = (r.source, r.group)
+            line = f"{r.host} {r.describe()}"
+            if r.until is not None:
+                line += f"  # temporary: {_minutes(r.until - now)} left"
+            out.append(line)
+        if where is None:
+            out += ["", "# no rules in force: strict mode denies everything"]
+        text, size = [], 0
+        for line in out:
+            size += len(line) + 1
+            if size > RENDER_MAX:
+                text.append("# ... truncated (too many rules); ask with /check")
+                break
+            text.append(line)
+        return "\n".join(text) + "\n"
+
+
+CHECK_URL_MAX = 2048
+RENDER_MAX = 256 * 1024
+CHECK_USAGE = ("usage: GET http://sandbox-mode.invalid/check?method=METHOD&url=URL"
+               " (URL percent-encoded, e.g. curl -sG --data-urlencode url=https://host/path"
+               " -d method=GET http://sandbox-mode.invalid/check)")
+
+
+def is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def parse_check_query(query: str) -> tuple[str, str] | None:
+    """The query of GET /check: exactly method=... and url=..., each once, nothing else.
+    Returns (method, url), or None (the caller answers 400 with CHECK_USAGE)."""
+    if len(query) > 3 * CHECK_URL_MAX + 64:
+        return None
+    try:
+        pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+    except ValueError:
+        return None
+    keys = [k for k, _ in pairs]
+    if sorted(keys) != ["method", "url"]:
+        return None
+    d = dict(pairs)
+    return d["method"], d["url"]
 
 
 def _minutes(seconds: float) -> str:
@@ -525,12 +631,10 @@ def _cli(argv: list[str]) -> int:
         if errors:
             print("\n".join(f"ERROR {e}" for e in errors))
             return 1
-        u = urlsplit(argv[3])
-        if u.scheme != "https" or (u.port or 443) != 443:
-            print("DENY  only https on port 443 is allowed in strict mode")
-            return 2
-        path = u.path + ("?" + u.query if u.query else "")
-        ok, reason = Policy(rules, groups).check(u.hostname or "", argv[2], path)
+        ok, reason = Policy(rules, groups).check_url(argv[2], argv[3])
+        if ok is None:
+            print(f"ERROR {reason}")
+            return 64
         print(f"{'ALLOW' if ok else 'DENY '} {reason}")
         return 0 if ok else 2
     if len(argv) >= 2 and argv[0] == "--temporary":

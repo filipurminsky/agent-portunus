@@ -309,6 +309,47 @@ class PinFlowTests(unittest.TestCase):
         ok, f = send("GET", "http://sandbox-mode.invalid/")
         self.assertEqual(f.response.content, b"strict\n")
 
+    def test_97b_policy_and_check_endpoints(self):
+        set_mode("strict")
+        with open(LOG) as fh:
+            before = fh.read()
+        for method in ("GET", "HEAD"):
+            ok, f = send(method, "http://sandbox-mode.invalid/policy")
+            self.assertFalse(ok)                                  # answered by the proxy
+            self.assertEqual(f.response.status_code, 200)
+            self.assertEqual(f.response.headers["content-type"], "text/plain; charset=utf-8")
+            self.assertEqual(f.response.headers["cache-control"], "no-store")
+            self.assertTrue(f.metadata.get("audit_skip"))
+        text = f.response.content.decode()
+        self.assertTrue(text.startswith("# mode: strict\n"))
+        self.assertIn("\napi.anthropic.com GET,HEAD /**\n", text)
+        q = "method=POST&url=https%3A%2F%2Fgithub.com%2Fo%2Fr%2Fgit-receive-pack"
+        ok, f = send("GET", f"http://sandbox-mode.invalid/check?{q}")
+        self.assertEqual(f.response.status_code, 200)
+        line = f.response.content.decode()
+        self.assertRegex(line, r"^deny POST /o/r/git-receive-pack not allowed for github\.com .*mode now: strict")
+        self.assertEqual(line.count("\n"), 1)
+        ok, f = send("HEAD", "http://sandbox-mode.invalid/check?method=GET&url=https://api.anthropic.com/v1/x")
+        self.assertTrue(f.response.content.startswith(b"allow [anthropic] strict.policy line "))
+        set_mode("log")
+        ok, f = send("GET", "http://sandbox-mode.invalid/check?method=GET&url=https://example.com/")
+        self.assertRegex(f.response.content.decode(), r"^deny host example\.com is not in the strict policy .*mode now: log")
+        set_mode("strict")
+        for q in ("", "?method=GET", "?method=FETCH&url=https://x.com/", "?method=GET&url=nope",
+                  "?method=GET&url=https://x.com/&x=1"):
+            ok, f = send("GET", f"http://sandbox-mode.invalid/check{q}")
+            self.assertEqual(f.response.status_code, 400, q)
+            self.assertIn(b"usage: GET http://sandbox-mode.invalid/check", f.response.content)
+        for method, path in (("POST", "/policy"), ("PUT", "/check?method=GET&url=https://x.com/"),
+                             ("GET", "/policy/x"), ("DELETE", "/policy")):
+            ok, f = send(method, f"http://sandbox-mode.invalid{path}")
+            self.assertEqual(f.response.status_code, 403, (method, path))
+            self.assertIn(b"GET /policy", f.response.content)
+        with open(LOG) as fh:
+            new = fh.read()[len(before):]
+        self.assertNotIn('"type": "http"', new)                  # reads are not logged as egress
+        self.assertEqual(new.count('"type": "blocked"'), 4)       # the 403s are
+
     def test_98_sandbox_can_end_log_mode_only(self):
         set_mode("log")
         ok, f = send("POST", "http://sandbox-mode.invalid/strict")

@@ -49,32 +49,53 @@ class UploadLimit:
         return cls(_env_int("LOG_UPLOAD_MAX_KB", 1024) * 1024,
                    _env_int("LOG_UPLOAD_HOUR_MB", 16) * 1048576, state_path=state_path)
 
-    def _charge_window(self, nbytes: int, now: float) -> bool:
-        if self._db is None:
-            db = sqlite3.connect(self.state_path, timeout=1)
-            try:
-                db.execute("CREATE TABLE IF NOT EXISTS usage (second INTEGER PRIMARY KEY, bytes INTEGER NOT NULL)")
-            except sqlite3.Error:
-                db.close()
-                raise
-            self._db = db
+    def _connect(self) -> sqlite3.Connection:
+        # Runs on the proxy's event loop: wait at most 0.2 s for another proxy process's lock
+        # (a timeout raises, and the caller refuses). isolation_level=None: we issue BEGIN and
+        # COMMIT ourselves. WAL + synchronous=NORMAL: no fsync per charge; a crash of the
+        # proxy loses nothing, a power loss at most the last charges. If the filesystem
+        # can't do WAL, journal_mode stays as it was and every charge still works.
+        db = sqlite3.connect(self.state_path, timeout=0.2, isolation_level=None)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("CREATE TABLE IF NOT EXISTS usage (second INTEGER PRIMARY KEY, bytes INTEGER NOT NULL)")
+        except BaseException:
+            db.close()
+            raise
+        return db
 
+    def _charge_window(self, nbytes: int, now: float) -> tuple[bool, int]:
+        """Reserve nbytes in the rolling window unless that would exceed it. Returns (fits,
+        bytes already charged in the window). Raises sqlite3.Error (lock timeout included)."""
+        if self._db is None:
+            self._db = self._connect()
+        db = self._db
         # Serialize expiry, check and reservation across overlapping proxy processes.
         # Round each charge's expiry up to the next second to retain the full hour.
-        with self._db as db:
-            db.execute("BEGIN IMMEDIATE")
+        db.execute("BEGIN IMMEDIATE")
+        try:
             db.execute("DELETE FROM usage WHERE second <= ?", (now - self.window,))
             total, = db.execute("SELECT COALESCE(SUM(bytes), 0) FROM usage").fetchone()
-            if total + nbytes > self.per_window:
-                return False
-            if nbytes:
+            fits = total + nbytes <= self.per_window
+            if fits and nbytes:
                 db.execute("INSERT INTO usage VALUES (?, ?) ON CONFLICT(second) "
                            "DO UPDATE SET bytes = bytes + excluded.bytes", (math.ceil(now), nbytes))
-        return True
+            db.execute("COMMIT")
+        except BaseException:
+            # Nothing was reserved. Drop the connection (rolls back) so the next charge
+            # starts clean; the caller refuses this one.
+            self._db = None
+            db.close()
+            raise
+        return fits, total
 
     def allow(self, key: str | None, nbytes: int, now: float | None = None) -> tuple[bool, str | None]:
         """Count nbytes for flow key (None: a one-shot HTTP request). Returns (True, None) and
         records it, or (False, reason) and records nothing."""
+        # Wall-clock time, not monotonic: charges are stored and must still mean something
+        # after a proxy restart. A backward clock jump keeps charges longer (the safe side);
+        # a forward jump ages them out early, freeing the budget sooner.
         now = time.time() if now is None else now
         flow_total = (self._flows.get(key, 0) if key is not None else 0) + nbytes
         if flow_total > self.per_flow:
@@ -82,12 +103,12 @@ class UploadLimit:
             return False, (f"log mode: {_size(flow_total)} sent in one {what} to a destination strict "
                            f"mode doesn't allow (limit {_size(self.per_flow)}, LOG_UPLOAD_MAX_KB)")
         try:
-            fits = self._charge_window(nbytes, now)
+            fits, total = self._charge_window(nbytes, now)
         except sqlite3.Error:
             return False, "log mode: cannot record the rolling upload budget"
         if not fits:
-            return False, (f"log mode: rolling upload limit exceeded in the last hour "
-                           f"(limit {_size(self.per_window)}, LOG_UPLOAD_HOUR_MB)")
+            return False, (f"log mode: {_size(total + nbytes)} sent in the last hour to destinations "
+                           f"strict mode doesn't allow (limit {_size(self.per_window)}, LOG_UPLOAD_HOUR_MB)")
         if key is not None:
             self._flows[key] = flow_total
         return True, None

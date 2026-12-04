@@ -527,6 +527,8 @@ st_repos_run() {
 
   if out=$("$ROOT/bin/sandbox" in --as "$name" "$src" 2>&1); then st_ok "in: host clone -> /workspace/$name"
   else st_bad "in: host clone -> /workspace/$name" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; return 1; fi
+  st_cli_refuses "work: a failed import stops before tmux" "git bundle create failed" \
+    work --as "$name" "$src" refs/heads/selftest-missing
   st_is "in: sandbox HEAD is the host clone's" "$(st_agent "$name" 'git rev-parse HEAD' 2>&1 || true)" "$h1"
   st_is "in: the sandbox repo commits as the host clone does (user.email)" \
     "$(st_agent "$name" 'git config --local user.email' 2>&1 || true)" "$(hgit -C "$src" config user.email || true)"
@@ -587,6 +589,16 @@ st_repos_run() {
   # git-push: from the host clone to its origin (a bare repo here), as branch main.
   { st_hgit clone -q --bare "$src" "$t/remote.git" && hgit -C "$dst" remote set-url origin "$t/remote.git" \
       && hgit -C "$dst" fetch -q origin; } >/dev/null 2>&1 || { st_bad "repos: bare remote created"; return 1; }
+  mkdir -p "$t/scanners"
+  printf '%s\n' '#!/bin/sh' 'exit 1' > "$t/scanners/gitleaks"
+  chmod +x "$t/scanners/gitleaks"
+  PATH="$t/scanners:$PATH" st_cli_refuses "git-push: a failed scanner stops even an override" \
+    "gitleaks failed" git-push -y --allow-leaks "$dst" main
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "$t/scanners/gitleaks"
+  PATH="$t/scanners:$PATH" st_cli_refuses "git-push: a missing report stops the push" \
+    "incomplete report" git-push -y --allow-leaks "$dst" main
+  st_is "git-push: scanner failure leaves remote untouched" \
+    "$(hgit -C "$t/remote.git" rev-parse refs/heads/main)" "$h1"
   st_cli_refuses "git-push: asks before pushing (no terminal, no -y)" "Not a terminal" git-push "$dst" main
   if out=$("$ROOT/bin/sandbox" git-push -y "$dst" main 2>&1 </dev/null); then st_ok "git-push: sandbox/main pushed"
   else st_bad "git-push: sandbox/main pushed" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi

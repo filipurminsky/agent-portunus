@@ -17,9 +17,10 @@ may be sent that way at all.
 """
 from __future__ import annotations
 
+import math
 import os
+import sqlite3
 import time
-from collections import deque
 
 WINDOW = 3600.0
 
@@ -34,39 +35,61 @@ def _size(n: int) -> str:
 
 
 class UploadLimit:
-    def __init__(self, per_flow: int, per_window: int, window: float = WINDOW):
+    def __init__(self, per_flow: int, per_window: int, window: float = WINDOW,
+                 state_path: str = ":memory:"):
         self.per_flow = per_flow
         self.per_window = per_window
         self.window = window
         self._flows: dict[str, int] = {}
-        self._recent: deque[tuple[float, int]] = deque()
-        self._recent_total = 0
+        self.state_path = state_path
+        self._db: sqlite3.Connection | None = None
 
     @classmethod
-    def from_env(cls) -> "UploadLimit":
+    def from_env(cls, state_path: str = ":memory:") -> "UploadLimit":
         return cls(_env_int("LOG_UPLOAD_MAX_KB", 1024) * 1024,
-                   _env_int("LOG_UPLOAD_HOUR_MB", 16) * 1048576)
+                   _env_int("LOG_UPLOAD_HOUR_MB", 16) * 1048576, state_path=state_path)
+
+    def _charge_window(self, nbytes: int, now: float) -> bool:
+        if self._db is None:
+            db = sqlite3.connect(self.state_path, timeout=1)
+            try:
+                db.execute("CREATE TABLE IF NOT EXISTS usage (second INTEGER PRIMARY KEY, bytes INTEGER NOT NULL)")
+            except sqlite3.Error:
+                db.close()
+                raise
+            self._db = db
+
+        # Serialize expiry, check and reservation across overlapping proxy processes.
+        # Round each charge's expiry up to the next second to retain the full hour.
+        with self._db as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM usage WHERE second <= ?", (now - self.window,))
+            total, = db.execute("SELECT COALESCE(SUM(bytes), 0) FROM usage").fetchone()
+            if total + nbytes > self.per_window:
+                return False
+            if nbytes:
+                db.execute("INSERT INTO usage VALUES (?, ?) ON CONFLICT(second) "
+                           "DO UPDATE SET bytes = bytes + excluded.bytes", (math.ceil(now), nbytes))
+        return True
 
     def allow(self, key: str | None, nbytes: int, now: float | None = None) -> tuple[bool, str | None]:
         """Count nbytes for flow key (None: a one-shot HTTP request). Returns (True, None) and
         records it, or (False, reason) and records nothing."""
-        now = time.monotonic() if now is None else now
-        while self._recent and self._recent[0][0] <= now - self.window:
-            self._recent_total -= self._recent.popleft()[1]
+        now = time.time() if now is None else now
         flow_total = (self._flows.get(key, 0) if key is not None else 0) + nbytes
         if flow_total > self.per_flow:
             what = "request" if key is None else "connection"
             return False, (f"log mode: {_size(flow_total)} sent in one {what} to a destination strict "
                            f"mode doesn't allow (limit {_size(self.per_flow)}, LOG_UPLOAD_MAX_KB)")
-        if self._recent_total + nbytes > self.per_window:
-            return False, (f"log mode: {_size(self._recent_total + nbytes)} sent in the last hour to "
-                           f"destinations strict mode doesn't allow (limit {_size(self.per_window)}, "
-                           "LOG_UPLOAD_HOUR_MB)")
+        try:
+            fits = self._charge_window(nbytes, now)
+        except sqlite3.Error:
+            return False, "log mode: cannot record the rolling upload budget"
+        if not fits:
+            return False, (f"log mode: rolling upload limit exceeded in the last hour "
+                           f"(limit {_size(self.per_window)}, LOG_UPLOAD_HOUR_MB)")
         if key is not None:
             self._flows[key] = flow_total
-        if nbytes:
-            self._recent.append((now, nbytes))
-            self._recent_total += nbytes
         return True, None
 
     def end(self, key: str) -> None:

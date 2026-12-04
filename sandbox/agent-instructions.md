@@ -158,7 +158,7 @@ sandbox policy-report                 # after log mode: what strict mode would h
 sandbox mode strict                   # back to the allowlist (the default)
 ```
 
-When the evidence shows a missing rule, suggest the narrowest fix: `sandbox allow HOST`
+When the evidence shows a missing rule, suggest a temporary exception: `sandbox allow --for 30m HOST`
 (read-only) for a host the task really needs, or with methods and paths when only some are
 refused. For a one-off need (downloading a toolchain or a dependency once) suggest
 `sandbox allow --for 30m ...`: the user stays in strict mode and nothing needs cleaning up.
@@ -173,6 +173,7 @@ apply live, no restart.
 ```sh
 sandbox status                        # containers, egress mode, credential pins
 sandbox shell                         # the user's terminal into this sandbox (tmux)
+sandbox work                          # from their clone: import or refresh, then open tmux
 sandbox shell --repo                  # from their clone: a tmux window in its /workspace repo
 sandbox up / down / rebuild           # start, stop, rebuild the image (system packages,
                                       # pinned tool versions; ends running sessions)

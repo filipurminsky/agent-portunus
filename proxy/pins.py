@@ -366,8 +366,11 @@ def find_pinned_cli(pins_path: str) -> int:
     line; "error<TAB>reason" (exit 2) when the pin store can't be read."""
     try:
         with open(pins_path, encoding="utf-8") as f:
-            hashes = set(json.load(f).get("pins", {}))
-    except (OSError, ValueError, AttributeError) as e:
+            pins = json.load(f)["pins"]
+            if not isinstance(pins, dict) or not all(re.fullmatch(r"[0-9a-f]{64}", h) for h in pins):
+                raise ValueError("invalid credential hashes")
+            hashes = set(pins)
+    except (OSError, ValueError, KeyError, TypeError) as e:
         print(f"error\t{type(e).__name__}")
         return 2
     text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")

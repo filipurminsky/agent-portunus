@@ -143,8 +143,7 @@ On the **host**, copy in a clone you own outside `~/sandbox`. Replace `~/git/rep
 with its path and use its directory name in the commands below.
 
 ```sh
-sandbox in ~/git/repo
-cd ~/git/repo && sandbox shell --repo   # tmux window in /workspace/repo
+sandbox work ~/git/repo      # import or refresh, then open tmux in /workspace/repo
 ```
 
 In the **sandbox**, start `claude` or `codex` and commit the changes you want to bring
@@ -157,7 +156,7 @@ Inspect the changes, including CI and build scripts, before merging or pushing.
 cd ~/git/repo
 sandbox out --lazygit        # sandbox/feature + local branch feature, then opens lazygit
 sandbox out --all            # every sandbox branch with new commits (several branches)
-sandbox git-push feature     # or push from lazygit; shows the commits, asks, pushes
+sandbox git-push feature     # scan the commits, review the preview, and confirm the push
 sandbox out-pipeline         # out, then git-push in one go (still shows the commits, asks)
 ```
 

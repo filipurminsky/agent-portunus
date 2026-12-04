@@ -576,11 +576,11 @@ denied() {
           path="/${url#*://*/}"; [[ "$url" == *://*/* ]] || path=/
           rule+="  $host: $reason"$'\n'
           rule+="    sandbox policy-test $method $(shq "$url")"$'\n'
-          rule+="    sandbox allow $(shq "$host") $method $(shq "$path")"
+          rule+="    sandbox allow --for 30m $(shq "$host") $method $(shq "$path")"
           [[ "$method" == GET || "$method" == HEAD ]] || rule+="    # a write: only if the task must send data here"
           rule+=$'\n'
         else
-          rule+="  $host: $reason"$'\n'"    sandbox allow $(shq "$host")            # read-only (GET,HEAD), all paths"$'\n'
+          rule+="  $host: $reason"$'\n'"    sandbox allow --for 30m $(shq "$host")            # read-only (GET,HEAD), all paths"$'\n'
         fi ;;
       pin)       pin+="  $host"$'\n' ;;
       guard)     guard+="  $host: $reason"$'\n' ;;
@@ -591,7 +591,6 @@ denied() {
 
   echo
   echo "Next steps (allow only what the task needs; the agent should say why):"
-  [[ -z "$rule" ]] || echo "(for a one-off need, add --for 30m after allow: the rule ends by itself)"
   [[ -z "$rule" ]] || printf '\nNot in the policy. Check with policy-test, then allow the narrowest rule if needed:\n%s' "$rule"
   [[ -z "$pin" ]] || printf '\nCredential not pinned: if this is your own login, run sandbox login (no policy change):\n%s' "$pin"
   [[ -z "$guard" ]] || printf '\nRefused by the model API guard, by design (sandbox allow does not change it):\n%s' "$guard"
@@ -1110,7 +1109,7 @@ sandbox_shell() {
   esac
   running || { init; compose up -d --build --wait --remove-orphans; }
   if [[ -z "$r" ]]; then
-    compose exec -u agent -w /workspace sandbox tmux new -A -s main
+    compose exec -e TERM="${TERM:-xterm-256color}" -u agent -w /workspace sandbox tmux new -A -s main
     return
   fi
   if ! compose exec -T -u agent sandbox test -d "/workspace/$r/.git" </dev/null 2>/dev/null; then
@@ -1123,7 +1122,7 @@ sandbox_shell() {
   echo "Opening /workspace/$r in tmux session main."
   # A new window in the running session (it becomes the current one), then attach; with no
   # session yet, the session's first window starts there.
-  compose exec -u agent -w "/workspace/$r" sandbox sh -c '
+  compose exec -e TERM="${TERM:-xterm-256color}" -u agent -w "/workspace/$r" sandbox sh -c '
     if tmux has-session -t main 2>/dev/null; then tmux new-window -t main: -c "$1" -n "$2"; fi
     exec tmux new -A -s main -c "$1"' _ "/workspace/$r" "${r##*/}"
 }
@@ -1305,20 +1304,23 @@ secret_scan() {
         /^[0-9a-f]{40}$|^[0-9a-f]{64}$/ { sha = substr($0, 1, 10); next }
         /^\+\+\+ / { path = substr($0, 5); sub(/^b\//, "", path); print substr($0, 2) > added; print sha " (path)" > map; next }
         /^@@ / { split($3, h, ","); ln = substr(h[1], 2) + 0; next }
-        /^\+/ { print substr($0, 2) > added; print sha " " path ":" ln > map; ln++ }' || true
-  hgit -C "$c" log --format='%B' "$ref" --not --remotes="$remote" > "$msg" 2>/dev/null || true
+        /^\+/ { print substr($0, 2) > added; print sha " " path ":" ln > map; ln++ }' || die "Push stopped: could not collect added lines for the credential scan."
+  hgit -C "$c" log --format='%B' "$ref" --not --remotes="$remote" > "$msg" 2>/dev/null || die "Push stopped: could not collect commit messages for the credential scan."
   touch "$in" "$map"
 
   # 1. Pinned credentials (needs a Python: the host's, else the proxy's).
   out=""
-  if [[ -r state/pins.json ]]; then
-    out=$(cat "$in" "$msg" | host_python -c 'import sys; sys.path.insert(0, sys.argv[1]); import pins; sys.exit(pins.find_pinned_cli(sys.argv[2]))' \
-            "$ROOT/proxy" "$ROOT/state/pins.json" 2>/dev/null) \
-      || out=$(cat "$in" "$msg" | compose exec -T proxy python3 -c 'import sys; sys.path.insert(0, "/addon"); import pins; sys.exit(pins.find_pinned_cli("/state/pins.json"))' 2>/dev/null) \
-      || out="error"
+  [[ -d state && -x state ]] || die "Push stopped: cannot inspect the pin state directory."
+  if [[ -e state/pins.json || -L state/pins.json ]]; then
+    if [[ -r state/pins.json ]] && host_python -c "pass" 2>/dev/null; then
+      out=$(cat "$in" "$msg" | host_python -c 'import sys; sys.path.insert(0, sys.argv[1]); import pins; sys.exit(pins.find_pinned_cli(sys.argv[2]))' \
+            "$ROOT/proxy" "$ROOT/state/pins.json" 2>/dev/null) || out="error"
+    else
+      out=$(cat "$in" "$msg" | compose exec -T proxy python3 -c 'import sys; sys.path.insert(0, "/addon"); import pins; sys.exit(pins.find_pinned_cli("/state/pins.json"))' 2>/dev/null) || out="error"
+    fi
   fi
   if [[ "$out" == error* ]]; then
-    echo "  (could not check for the sandbox's AI credentials: no usable Python here or in the proxy)"
+    die "Push stopped: could not complete the pinned-credential scan. Check state/pins.json and the host or proxy Python."
   elif [[ -n "$out" ]]; then
     PINNED_N=$(grep -c . <<<"$out")
     echo "  !! $PINNED_N of the sandbox's own AI credentials (pinned by the proxy) appear in these commits."
@@ -1332,15 +1334,23 @@ secret_scan() {
   for f in "$in" "$msg"; do
     rm -f "$json"
     n=0
-    (cd "$d/empty" && gitleaks stdin --no-banner -l error --redact --ignore-gitleaks-allow \
+    (cd "$d/empty" && gitleaks stdin --exit-code 23 --no-banner -l error --redact --ignore-gitleaks-allow \
        -i "$d/empty" -f json -r "$json" < "$f" >/dev/null 2>&1) || n=$?
-    [[ $n -le 1 && -s "$json" ]] || { [[ $n -le 1 ]] || echo "  (gitleaks failed: exit $n; not checked)"; continue; }
+    [[ $n -eq 0 || $n -eq 23 ]] || die "Push stopped: gitleaks failed (exit $n)."
+    jq -ers --argjson status "$n" '
+      if length == 1 and (.[0] | type == "array") and
+         ((.[0] | length > 0) == ($status == 23)) and
+         all(.[0][]; (.StartLine | type == "number" and . > 0 and . == floor)
+                     and (.RuleID | type == "string" and length > 0))
+      then .[0] | map([.StartLine, .RuleID] | @tsv) | join("\n")
+      else error("invalid scan report") end' "$json" > "$d/findings" \
+      || die "Push stopped: gitleaks returned an incomplete report."
     while IFS=$'\t' read -r line rule; do
-      [[ "$line" =~ ^[0-9]+$ ]] || continue
+      [[ -n "$line" ]] || continue
       if [[ "$f" == "$in" ]]; then label=$(sed -n "${line}p" "$map"); else label="commit message"; fi
       LEAKS_N=$((LEAKS_N + 1))
       [[ $LEAKS_N -le 20 ]] && printf '  !! %-24s %s\n' "secret? $rule" "$label" | sanitize | cut -c 1-200
-    done < <(jq -r '.[] | "\(.StartLine)\t\(.RuleID)"' "$json" 2>/dev/null)
+    done < "$d/findings"
   done
   [[ $LEAKS_N -le 20 ]] || echo "  ... and $((LEAKS_N - 20)) more"
   [[ $LEAKS_N -eq 0 ]] || echo "  $LEAKS_N possible secret(s) found by gitleaks (values redacted)."
@@ -1590,7 +1600,7 @@ $(printf '%s\n' "$n" | sanitize | sed 's/^/  /')"
   fi
   for b in "$@"; do
     ref="refs/remotes/sandbox/$b"
-    hgit check-ref-format "refs/heads/$b" && hgit -C "$c" rev-parse -q --verify "$ref^{commit}" >/dev/null \
+    hgit check-ref-format "refs/heads/$b" && ref=$(hgit -C "$c" rev-parse -q --verify "$ref^{commit}") \
       || die "No branch sandbox/$(printf '%s' "$b" | sanitize) in $c (run sandbox out first)."
     remote=$(hgit -C "$c" config --get "branch.$b.remote" || true)
     case "$remote" in ""|.|sandbox) remote=origin ;; esac
@@ -2013,6 +2023,8 @@ left out when you are inside it. in / out record the sandbox repo in CLONE's git
 (sandbox.repo), so later ones need no REPO: cd ~/git/repo && sandbox out
 
 Getting a repo in:
+  work [--as NAME] [CLONE] [REF...]
+                run in, then open its repository in tmux (shell --repo)
   in [--as NAME] [CLONE] [REF...]
                 bundle CLONE (default: HEAD, local branches, tags; not stashes) and stream it
                 in: first time git clone into /workspace/NAME (NAME = recorded, else CLONE's
@@ -2149,6 +2161,7 @@ case "$cmd" in
   check)   check_repo "$@" && echo "OK: no hooks or risky config found (right now)." ;;
   export)  export_bundle "$@" ;;
   in)      repo_in "$@" ;;
+  work)    repo_in "$@"; sandbox_shell --repo "$HOST_CLONE" ;;
   out)     repo_out "$@" ;;
   git-push) git_push "$@" ;;
   out-pipeline) out_pipeline "$@" ;;

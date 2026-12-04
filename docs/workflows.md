@@ -10,7 +10,7 @@ outside any agent-controlled host directory. Code moves between the two as git b
 | `git commit`, branch, rebase, `lazygit` | sandbox | authored with your host `user.name` / `user.email` |
 | clone / fetch a **public** GitHub repo | sandbox | HTTPS, read-only |
 | clone / fetch a **private** repo | host, then `sandbox in` | the sandbox has no git credentials |
-| `git push` | host clone, after `sandbox out` | push is blocked from the sandbox |
+| `sandbox git-push` | host clone, after `sandbox out` | scans commits before publishing |
 | `gh pr create`, reviews, CI status | host clone | `gh` isn't in the sandbox; `api.github.com` is read-only |
 | `npm` / `pip` / `cargo` installs | sandbox | registries are allowed read-only |
 | apt packages, other system tools | `sandbox/Dockerfile`, then `sandbox rebuild` | no root in the sandbox; Ubuntu mirrors aren't allowed |
@@ -63,8 +63,9 @@ git clone git@github.com:org/repo.git ~/git/repo
 sandbox in ~/git/repo                 # -> /workspace/repo, current branch checked out
 ```
 
-Inside the clone, `cd ~/git/repo && sandbox in` does the same. To start working on it, from
-the same clone:
+Use `sandbox work ~/git/repo` to import or refresh the clone and open its tmux window in one command. Inside the clone, `sandbox work` finds it automatically.
+
+To enter an already imported repository without refreshing it, run this from its host clone:
 
 ```sh
 sandbox shell --repo                  # new tmux window in /workspace/repo (session "main")
@@ -99,7 +100,7 @@ records the sandbox repo in the clone's git config as `sandbox.repo`):
 ```sh
 # host
 cd ~/git/repo
-sandbox in                      # first time: -> /workspace/repo
+sandbox work                    # import or refresh, then enter /workspace/repo
 
 # sandbox
 git switch -c fu/DATA-123 && git commit -am "..."
@@ -111,8 +112,7 @@ sandbox out --lazygit           # sandbox/fu/DATA-123 + local branch fu/DATA-123
 In lazygit, review the branch **without checking it out**: in the branches panel, `Enter` on
 `fu/DATA-123` lists its commits, `Enter` on a commit its files and diff; or select `main`,
 press `W` and pick the branch for the full diff. Read all of it, CI config too: pushing may run
-it. Then push it with `P` (lazygit asks for the upstream: `origin fu/DATA-123`) and open the
-pull request with `o`. From the shell instead:
+it. Quit lazygit, then use the host wrapper to scan and push the reviewed commits before opening the pull request.
 
 ```sh
 sandbox git-push fu/DATA-123       # shows the commits, asks, pushes to origin
@@ -171,6 +171,8 @@ files that can run code (as `out` does), and asking (`-y` skips the question). I
 pushed, and the commit messages, for secrets: a plain copy of one of the sandbox's own AI
 credentials (the hashes the proxy pinned) always stops the push; a gitleaks finding (if
 gitleaks is installed: `brew install gitleaks`) stops it unless you add `--allow-leaks`.
+An incomplete Git or pinned-credential scan stops the push. If installed, gitleaks must also finish and produce a valid report, including when using `--allow-leaks`.
+
 gitleaks runs with its default rules, ignoring `gitleaks:allow` comments and any
 `.gitleaks.toml` or `.gitleaksignore` in the branch, since the agent wrote those too. Both
 catch careless leaks, not an agent that encodes or splits a secret.

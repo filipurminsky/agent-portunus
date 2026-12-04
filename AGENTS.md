@@ -39,6 +39,7 @@ regression unless the user explicitly asked for it. Read
 | `policy/pin-window` | login window end (epoch s), written by `sandbox login`, gitignored |
 | `policy/mode-until` | when log mode ends (epoch s or `never`; missing/invalid/past = strict), written by `sandbox mode log`, gitignored |
 | `state/pins.json` | SHA-256 hashes of pinned AI credentials; proxy-only mount, gitignored |
+| `state/uploads.sqlite3` | rolling log-mode upload counts by second, shared across proxy restarts; proxy-only mount, gitignored |
 | `state/mode-ended` | written by the proxy when the agent ends log mode (`POST http://sandbox-mode.invalid/strict`): copy of mode-until; removed by `sandbox mode`; gitignored |
 | `bin/sandbox` | host-side bash wrapper for everything (up, shell, mode, allow, denied, in, out, git-push, vm, ...); `vm_mounts` = what the Colima VM sees |
 | `completions/_sandbox` | zsh completion; never runs git (reads dir names and ref files) |

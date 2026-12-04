@@ -801,6 +801,28 @@ class UploadLimitTests(unittest.TestCase):
         self.assertTrue(u.allow(None, 10, now=4)[0])     # what still fits
         self.assertTrue(u.allow(None, 80, now=3600.5)[0])  # the first one aged out
 
+    def test_budget_survives_restart_and_expires(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "uploads.sqlite3")
+            first = U.UploadLimit(100, 100, state_path=path)
+            self.assertTrue(first.allow("a", 70, now=10.4)[0])
+            first._db.close()
+            second = U.UploadLimit(100, 100, state_path=path)
+            self.assertFalse(second.allow("b", 31, now=11)[0])
+            self.assertTrue(second.allow("b", 30, now=11)[0])
+            self.assertFalse(second.allow(None, 1, now=3610.3)[0])
+            self.assertTrue(second.allow(None, 100, now=3611)[0])
+            second._db.close()
+
+    def test_unusable_budget_refuses_upload(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "uploads.sqlite3")
+            with open(path, "wb") as f:
+                f.write(b"invalid database")
+            ok, reason = U.UploadLimit(100, 100, state_path=path).allow(None, 1)
+            self.assertFalse(ok)
+            self.assertIn("cannot record", reason)
+
     def test_refused_is_not_counted(self):
         u = U.UploadLimit(per_flow=100, per_window=150)
         self.assertFalse(u.allow(None, 120, now=0)[0])

@@ -153,7 +153,7 @@ def _pins_error(msg: str) -> None:
 PINS = pinmod.PinStore(os.path.join(STATE_DIR, "pins.json"), on_error=_pins_error)
 WINDOW = pinmod.LoginWindow(os.path.join(POLICY_DIR, "pin-window"))
 # Log mode: limits on what goes to destinations strict mode would refuse (uploads.py).
-UPLOADS = uploads.UploadLimit.from_env()
+UPLOADS = uploads.UploadLimit.from_env(os.path.join(STATE_DIR, "uploads.sqlite3"))
 # http://sandbox-mode.invalid/ (through the proxy): the proxy itself answers with the egress
 # mode, so the agent can say so when log mode is on (sandbox/agent-instructions.md). Nothing it
 # couldn't find out by trying a host; .invalid never resolves, so no one else can answer.

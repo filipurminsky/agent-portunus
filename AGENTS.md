@@ -2,8 +2,10 @@
 
 Guidance for AI agents working on this repository. The [README](README.md) contains the quick start and links to the user guides in `docs/`.
 
-A Docker sandbox for running Claude Code and Codex. The agent container sees only
-`$SANDBOX_DIR` (default `~/sandbox`) at `/workspace`, and its only way to the internet is a
+A Docker sandbox for running Claude Code and Codex. The agent's workspace at
+`/workspace` defaults to a project-scoped Docker named volume. With
+`SANDBOX_WORKSPACE=bind`, the workspace comes from `$SANDBOX_DIR` (default
+`~/sandbox`). The agent's only way to the internet is a
 TLS-intercepting mitmproxy container that audit-logs every request and enforces an egress
 policy (`log` or `strict` mode, switched live). On macOS it runs on Docker Desktop or on a
 dedicated Colima VM (`sandbox vm`), which mounts only what the stack needs and adds Sysbox so

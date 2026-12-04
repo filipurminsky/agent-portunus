@@ -43,14 +43,17 @@ The model doesn't have to be malicious for that to go wrong:
 - **No direct route to the internet.** The sandbox sits on a network with no way out
   except a TLS-inspecting proxy. In strict mode only an allowlist of package registries,
   docs and model APIs is reachable; private and local network addresses are always blocked.
-- **Your accounts only.** Model API requests must carry credentials you logged in with,
-  so a hijacked agent can't ship your code to an attacker's API account. Provider
-  features that would fetch arbitrary URLs on the agent's behalf are refused.
+- **Model credentials are pinned.** After the login window closes, strict mode rejects
+  requests to Anthropic or OpenAI that carry an unpinned credential. Requests without
+  credentials pass the pinning check. Strict mode also blocks provider features that
+  could fetch arbitrary URLs for the agent. Log mode records these violations as
+  `would-deny`.
 - **Credentials stay outside (opt-in).** With `SANDBOX_CREDENTIAL_VAULT=1` the sandbox gets
   placeholders for its Claude and Codex logins and the proxy adds the real tokens on the way
   out; `sandbox secret set` does the same for an API key or token for other hosts.
-- **Every request is on record.** The proxy writes an audit log of all traffic, with
-  credentials redacted, so you can see what the agent did and what was denied.
+- **Requests are audited.** The default JSONL log records request metadata and policy
+  decisions and redacts credential headers. Optional binary body captures and full
+  `FLOW_FILE` captures can contain unredacted secrets. See [audit logs](docs/security.md#audit-logs).
 - **Commits come out through a gate.** Changes leave as git bundles imported into your
   own clone, never by running host git inside the agent's repo, and are checked for
   leaked credentials before you push. You review, you decide.
@@ -113,6 +116,7 @@ to the stack. Strict mode restricts outbound requests to the allowlist.
 On the **host**, start in this checkout with Git, the Docker CLI and the Compose
 plugin installed (`docker compose version` should work). If you already run this
 stack on Docker Desktop, follow the [migration steps](docs/setup.md#colima-vm-recommended-on-macos).
+For an existing Colima installation, see [rebuilds and upgrades](docs/setup.md#rebuilds-and-upgrades).
 
 ```sh
 brew install colima jq
@@ -179,8 +183,10 @@ Existing users: the old `~/sandbox` is not migrated or deleted automatically. Se
 
 ## What the sandbox can access
 
-- The agent can read and modify the entire mounted workspace and read its stored
-  model credentials. Keep unrelated projects and accounts in separate instances.
+- The agent can read and modify the entire mounted workspace. By default it can also
+  read its stored Claude and Codex tokens. With the vault enabled, new logins receive
+  placeholders. Existing logins switch to placeholders on their next token refresh.
+  Keep unrelated projects and accounts in separate instances.
 - Approved model APIs can receive source code in strict mode. Switching to
   `log` mode permits requests to any public destination.
 - Run host Git and IDEs that automatically execute Git or project tasks only in

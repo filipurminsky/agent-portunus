@@ -18,7 +18,7 @@ sandbox vm status            # what the VM mounts from your Mac
 Why it is stricter than Docker Desktop:
 
 - **The VM itself sees only what the stack mounts:** this checkout's `ca/`, `logs/`,
-  `state/` read-write (plus the workspace directory only in opt-in bind mode); `policy/`, `proxy/` and your nvim, tmux,
+  `state/` read-write (plus the workspace directory only in opt-in bind mode); `policy/`, `proxy/`, `secrets/` and your nvim, tmux,
   lazygit, yazi, tmux-which-key config dirs read-only; the managed-settings dir if present. Not your home
   folder, not the rest of this checkout (so an escape into the VM can't rewrite
   `bin/sandbox`). Docker Desktop's file sharing only limits what containers can mount. One
@@ -100,7 +100,7 @@ file (yours, or one an agent talked you into) could mount your whole home folder
 Settings → Resources → File sharing to what this project mounts:
 
 - `~/sandbox` (or your `SANDBOX_DIR`), only in opt-in bind mode
-- this checkout's `ca/`, `policy/`, `logs/`, `state/` and `proxy/` (build contexts are sent by
+- this checkout's `ca/`, `policy/`, `logs/`, `state/`, `proxy/` and `secrets/` (build contexts are sent by
   the Docker client and need no sharing)
 - `~/.config/nvim`, `~/.config/tmux`, `~/.config/lazygit`, `~/.config/yazi`,
   `~/.config/tmux-which-key` (if you use the tmux-which-key plugin)
@@ -152,6 +152,20 @@ each and restores the original mode (also on Ctrl-C); in the log phase any publi
 reachable and in the strict phase open WebSockets are cut, so don't run it mid-task.
 
 ## Rebuilds and upgrades
+
+After updating the checkout, run `sandbox up` to build changed images and apply Compose
+changes, then run `sandbox selftest`. On Colima, an upgrade can also change the host
+directories the VM mounts. For example, the proxy now needs read-only access to
+`secrets/`. If the wrapper reports a mount mismatch, finish active sandbox sessions
+and run these commands on the host. The workspace volume and logins persist.
+
+```sh
+sandbox down
+sandbox vm stop
+sandbox vm start
+sandbox up
+sandbox selftest
+```
 
 Versions are pinned: `sandbox/Dockerfile` (Ubuntu digest, Node, Neovim + sha256, nvm, uv and rustup + sha256, Claude Code,
 Codex, the Docker CLI image digest), `proxy/Dockerfile` (mitmproxy digest),

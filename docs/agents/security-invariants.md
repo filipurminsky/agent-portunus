@@ -116,8 +116,9 @@ explicitly asked for it.
    a request to a server the agent chose. Expiry (`TTL_DAYS`) is checked on every lookup, not
    only at startup. Token fields pinned from responses use `redact.is_sensitive`, so anything
    pinned is also redacted in the log.
-   Only hashes are stored, in `state/` (proxy-only mount, 0600); tokens never go to disk or
-   the log. `state/` and `policy/` must never be mounted into the sandbox.
+   `state/pins.json` holds only hashes (proxy-only mount, 0600). Real tokens are on disk only
+   in `state/vault.json` (credential vault, invariant 16), never in the log, never in the
+   sandbox. `state/`, `policy/` and `secrets/` must never be mounted into the sandbox.
 10. **Model API guard** (`apiguard.py`): requests to provider hosts that make the provider
     fetch a request-chosen URL are denied like policy violations: `mcp_servers`, `mcp*` /
     `web_fetch*` tools, tools with `server_url` / `connector_id`, `url` content sources,
@@ -170,5 +171,28 @@ explicitly asked for it.
     anything; rules come only from the host (`sandbox approve` / `denied --pick` use the
     `allow` path: validation, lock, atomic write). Agent-chosen text (hosts, paths) reaches
     the terminal only sanitized, and `osascript` gets it only as an argv item.
+
+16. **Credential vault and secrets** (`vault.py`): with `CREDENTIAL_VAULT=1` every response
+    of a `TOKEN_ENDPOINTS` POST (any status, any trust) is pinned as in invariant 9 and then
+    rewritten so the client gets placeholders; real tokens go to `state/vault.json` (0600,
+    atomic writes, corrupt = empty, entries unused for `TTL_DAYS` dropped). A response that
+    can't be parsed and rewritten, or where a token would survive (e.g. inside another
+    string), is replaced by a 502: a real token never reaches the client in vault mode. Token
+    endpoint responses are never streamed (`responseheaders`). Off (the default, and any
+    invalid value, with a warning record) means no new placeholders; existing ones are still
+    swapped back. Host secrets live in `secrets/NAME` (0700 dir, 0600 files, written atomically
+    by `sandbox secret`), mounted read-only into the proxy only (and read-only in `vm_mounts`).
+    Substitution (`_substitute`, first thing in `request` after the mode endpoint) happens only
+    on https:443 when Host == SNI == connection target (`_identity_mismatch(require_target=True)`:
+    an unknown target means no substitution), only in credential headers (`credential_header`:
+    Authorization, Cookie, key/token/auth-named headers; never Proxy-Authorization) and, on
+    token endpoints, in the single unambiguous `LINEAGE_GRANTS` body field; never in other
+    bodies, URLs or WebSocket messages (a provider could echo them). A vault placeholder is
+    swapped only toward the provider family that issued it, a secret only toward its hosts
+    (policy host syntax). Substitution never changes the verdict: `_evaluate` runs on the real
+    values, and a request it doesn't allow (log mode's would-deny too) is sent with the
+    placeholders put back. Substituted vault tokens still need their pin; only host secrets
+    count as pinned. Log records carry `pins.short` hashes of real values or secret names,
+    never values or placeholders, and headers a value was substituted into are redacted.
 
 For enforcement changes, verify as described in [testing.md](testing.md).

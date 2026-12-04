@@ -6,6 +6,7 @@ policy/.mode.tmp
 policy/.strict.*
 bundles/
 state/
+secrets/
 policy/pin-window
 policy/mode-until
 policy/.mode-until.tmp

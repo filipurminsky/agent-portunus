@@ -111,15 +111,25 @@ Use a dedicated Colima VM, keep egress in strict mode, and transfer commits with
 `sandbox in` and `sandbox out`. The VM limits the host directories available
 to the stack. Strict mode restricts outbound requests to the allowlist.
 
+### Prerequisites
+
+Install these on your Mac:
+
+- **Git** to clone this repository and transfer commits between the host and sandbox.
+- **jq** for `sandbox selftest` and `sandbox logs`.
+- **Docker CLI with the Compose plugin**. Verify that `docker compose version` succeeds.
+- **Colima** for the dedicated VM. If you use Docker Desktop instead, start Docker Desktop and skip `sandbox vm start` below.
+
+For a fresh Colima setup with Homebrew, run `brew install git jq docker docker-compose colima`.
+If Docker cannot find Compose, follow the plugin setup instructions in `brew info docker-compose`.
+
 ### Start and verify the sandbox
 
-On the **host**, start in this checkout with Git, the Docker CLI and the Compose
-plugin installed (`docker compose version` should work). If you already run this
-stack on Docker Desktop, follow the [migration steps](docs/setup.md#colima-vm-recommended-on-macos).
+Run these commands on the **host** from this checkout. If you are switching an existing
+stack from Docker Desktop to Colima, follow the [migration steps](docs/setup.md#colima-vm-recommended-on-macos).
 For an existing Colima installation, see [rebuilds and upgrades](docs/setup.md#rebuilds-and-upgrades).
 
 ```sh
-brew install colima jq
 export PATH="$PWD/bin:$PATH"
 sandbox vm start
 sandbox up

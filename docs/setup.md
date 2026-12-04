@@ -126,6 +126,10 @@ Close the window with `sandbox login close` on the host before starting work.
 If the proxy returns 403 "credential not pinned", open a new window, use the
 agent once, then close the window. See [credential pinning](security.md#credential-pinning-your-accounts-only).
 
+With the [credential vault](security.md#credential-vault-and-secrets) on
+(`SANDBOX_CREDENTIAL_VAULT=1 sandbox up`), the volumes hold placeholders instead of tokens.
+If a placeholder stops working (vault cleared, or unused for 60 days), log in again as above.
+
 ## Verifying the setup
 
 ```sh
@@ -135,7 +139,7 @@ sandbox selftest --modes    # also log mode, ended log mode, corrupt mode file; 
 
 `selftest` checks the running stack end to end: containers built from the current code,
 the sandbox on the internal network only with no route, DNS or direct connection out,
-capabilities/mounts/limits, owner-only `logs/`, `ca/` and `state/`, on Colima the host paths
+capabilities/mounts/limits, owner-only `logs/`, `ca/`, `state/` and `secrets/`, on Colima the host paths
 the VM mounts and the `docker` service's isolation (Sysbox, network, mounts, TLS), the repo
 round trip (`in` with a throwaway repo, commit and plant git hooks / `core.fsmonitor` as the
 agent, `check`, `out`, `git-push` to a throwaway bare remote, workspace mount type and path checks, and that no planted hook

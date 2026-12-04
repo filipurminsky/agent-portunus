@@ -46,6 +46,9 @@ The model doesn't have to be malicious for that to go wrong:
 - **Your accounts only.** Model API requests must carry credentials you logged in with,
   so a hijacked agent can't ship your code to an attacker's API account. Provider
   features that would fetch arbitrary URLs on the agent's behalf are refused.
+- **Credentials stay outside (opt-in).** With `SANDBOX_CREDENTIAL_VAULT=1` the sandbox gets
+  placeholders for its Claude and Codex logins and the proxy adds the real tokens on the way
+  out; `sandbox secret set` does the same for an API key or token for other hosts.
 - **Every request is on record.** The proxy writes an audit log of all traffic, with
   credentials redacted, so you can see what the agent did and what was denied.
 - **Commits come out through a gate.** Changes leave as git bundles imported into your

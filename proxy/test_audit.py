@@ -1,10 +1,12 @@
-"""Integration tests for audit.py's credential-pinning glue, driving the real hooks.
+"""Integration tests for audit.py's credential-pinning and credential-vault glue, driving the
+real hooks.
 
 Needs mitmproxy, so it runs in the proxy container (`sandbox selftest` runs it):
   docker compose exec -T proxy python3 -I -B /addon/test_audit.py
 Uses temporary policy/state/log dirs; never touches /state or the real audit log.
 """
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -19,9 +21,11 @@ os.mkdir(POL)
 os.mkdir(STATE)
 shutil.copy(os.environ.get("TEST_POLICY", "/policy/strict.policy"), os.path.join(POL, "strict.policy"))
 LOG = os.path.join(D, "audit.jsonl")
+SECRETS = os.path.join(D, "secrets")
+os.mkdir(SECRETS)
 # AUDIT_REDACT=0 must have no effect: header redaction has no off switch (test_y checks).
 os.environ.update(AUDIT_LOG=LOG, POLICY_DIR=POL, PIN_STATE_DIR=STATE, AUDIT_BODIES="0",
-                  AUDIT_REDACT="0")
+                  AUDIT_REDACT="0", CREDENTIAL_VAULT="1", SECRETS_DIR=SECRETS)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mitmproxy import http  # noqa: E402
@@ -350,6 +354,275 @@ class PinFlowTests(unittest.TestCase):
         self.assertFalse(os.path.exists(LOG + ".3"), "only AUDIT_KEEP rotated files are kept")
         self.assertLess(max(sizes), 12 * 1024)
         self.assertEqual(os.stat(LOG + ".1").st_mode & 0o777, 0o600)
+
+
+def raw_send(method, url, headers=None, body=b"", status=200, resp_body=b"", resp_headers=None,
+             target=None):
+    """Like send(), with a raw response body (and the responseheaders hook)."""
+    f = tflow.tflow()
+    f.request = http.Request.make(method, url, body, headers or {})
+    f.client_conn.sni = target or f.request.host
+    audit._TARGET[f.server_conn.id] = target or f.request.host
+    f.response = None
+    A.request(f)
+    if f.response is not None:
+        return False, f
+    f.response = http.Response.make(status, b"", resp_headers or {"content-type": "application/json"})
+    f.response.raw_content = resp_body          # as received (make() would encode it again)
+    f.response.headers["content-length"] = str(len(resp_body))
+    A.responseheaders(f)
+    A.response(f)
+    return True, f
+
+
+def write_secret(name, hosts, value):
+    p = os.path.join(SECRETS, name)
+    with open(p + ".tmp", "w") as fh:
+        json.dump({"hosts": hosts, "value": value}, fh)
+    os.chmod(p + ".tmp", 0o600)
+    os.replace(p + ".tmp", p)
+
+
+class VaultFlowTests(unittest.TestCase):
+    """CREDENTIAL_VAULT=1: clients get placeholders, the proxy swaps them back."""
+
+    @classmethod
+    def setUpClass(cls):
+        set_mode("strict")
+        window(False)
+
+    def setUp(self):
+        audit.VAULT_ON = True
+
+    def tearDown(self):
+        audit.VAULT_ON = True
+        window(False)
+        set_mode("strict")
+
+    def login(self, tag):
+        """A login in the window: returns (real access, real refresh, client's response)."""
+        a, r = tok(f"vlt-{tag}-a"), tok(f"vlt-{tag}-r")
+        window(True)
+        ok, f = refresh({"grant_type": "authorization_code", "code": "c" * 40},
+                        {"access_token": a, "refresh_token": r, "expires_in": 28800,
+                         "token_type": "Bearer"})
+        window(False)
+        self.assertTrue(ok)
+        return a, r, json.loads(f.response.content)
+
+    def test_a_response_rewritten_and_placeholder_works(self):
+        a, r, got = self.login("one")
+        pa, pr = got["access_token"], got["refresh_token"]
+        self.assertTrue(pa.startswith("sk-ant-oat01-ptn"), pa)
+        self.assertTrue(pr.startswith("sk-ant-oat01-ptn"), pr)   # tok() uses the oat prefix
+        self.assertNotIn(a, json.dumps(got))
+        self.assertNotIn(r, json.dumps(got))
+        self.assertEqual((got["expires_in"], got["token_type"]), (28800, "Bearer"))
+        # the real token is pinned, the placeholder is swapped back on the way out
+        self.assertTrue(api(a))
+        ok, f = send("POST", API_URL, bearer(pa), b'{"model": "x"}')
+        self.assertTrue(ok)
+        self.assertEqual(f.request.headers["authorization"], f"Bearer {a}")
+        self.assertEqual(f.metadata["substituted"][0]["kind"], "vault")
+        self.assertEqual(f.metadata["policy"]["verdict"], "allow")
+
+    def test_b_refresh_with_placeholder_migrates(self):
+        a, r, got = self.login("two")
+        a2, r2 = tok("vlt-two-a2"), tok("vlt-two-r2")
+        ok, f = refresh({"grant_type": "refresh_token", "refresh_token": got["refresh_token"],
+                         "client_id": "9d1c250a-e61b"}, {"access_token": a2, "refresh_token": r2})
+        self.assertTrue(ok)
+        self.assertEqual(json.loads(f.request.content)["refresh_token"], r, "real refresh token sent")
+        self.assertEqual(f.metadata.get("pin_trust"), "lineage")
+        got2 = json.loads(f.response.content)
+        self.assertNotIn(a2, f.response.text)
+        self.assertTrue(send("POST", API_URL, bearer(got2["access_token"]), b'{"model": "x"}')[0])
+        # a form-encoded refresh works the same way
+        ok, f = send("POST", TOKEN_URL, {"content-type": "application/x-www-form-urlencoded"},
+                     f"grant_type=refresh_token&refresh_token={got2['refresh_token']}".encode())
+        self.assertIn(f"refresh_token={r2}".encode(), f.request.content)
+
+    def test_c_no_substitution_on_host_sni_mismatch(self):
+        _, _, got = self.login("three")
+        pa = got["access_token"]
+        set_mode("log")      # log mode forwards the fronted request: it must keep the placeholder
+        ok, f = send("POST", API_URL, bearer(pa), b'{"model": "x"}', target="fronting.example")
+        self.assertTrue(ok)
+        self.assertEqual(f.metadata["policy"]["verdict"], "would-deny")
+        self.assertEqual(f.request.headers["authorization"], f"Bearer {pa}")
+        self.assertNotIn("substituted", f.metadata)
+        # SNI differs, connection target matches
+        f = tflow.tflow()
+        f.request = http.Request.make("POST", API_URL, b'{"model": "x"}', bearer(pa))
+        f.client_conn.sni = "fronting.example"
+        audit._TARGET[f.server_conn.id] = "api.anthropic.com"
+        f.response = None
+        A.request(f)
+        self.assertEqual(f.request.headers["authorization"], f"Bearer {pa}")
+        # connection target unknown: no substitution either
+        f = tflow.tflow()
+        f.request = http.Request.make("POST", API_URL, b'{"model": "x"}', bearer(pa))
+        f.client_conn.sni = "api.anthropic.com"
+        audit._TARGET.pop(f.server_conn.id, None)
+        f.response = None
+        A.request(f)
+        self.assertEqual(f.request.headers["authorization"], f"Bearer {pa}")
+
+    def test_d_family_scoped(self):
+        _, _, got = self.login("four")
+        ok, f = send("GET", "https://chatgpt.com/backend-api/models", bearer(got["access_token"]))
+        self.assertFalse(ok, "placeholder not swapped toward OpenAI, so not pinned there")
+        self.assertIn(b"credential not pinned", f.response.content)
+        set_mode("log")
+        ok, f = send("GET", "https://example.com/", bearer(got["access_token"]))
+        self.assertEqual(f.request.headers["authorization"], f"Bearer {got['access_token']}")
+
+    def test_e_undone_when_strict_policy_refuses(self):
+        a, _, got = self.login("five")
+        set_mode("log")
+        body = json.dumps({"model": "m", "messages": [], "mcp_servers": [{"url": "https://e"}]})
+        ok, f = send("POST", API_URL, bearer(got["access_token"]), body.encode())
+        self.assertTrue(ok)
+        self.assertEqual(f.metadata["policy"]["verdict"], "would-deny")
+        self.assertEqual(f.request.headers["authorization"], f"Bearer {got['access_token']}")
+        self.assertIn("undone", f.metadata["substituted"][0])
+        set_mode("strict")
+        ok, f = send("POST", "https://api.anthropic.com/v1/files", bearer(got["access_token"]))
+        self.assertFalse(ok)
+        self.assertNotIn(a, f.request.headers["authorization"])
+
+    def test_f_untrusted_login_vaulted_not_pinned(self):
+        # outside the window: the client still never sees the real token, and the
+        # placeholder is refused like the token would be
+        a = tok("vlt-untrusted")
+        ok, f = refresh({"grant_type": "authorization_code", "code": "e" * 40}, {"access_token": a})
+        got = json.loads(f.response.content)
+        self.assertNotEqual(got["access_token"], a)
+        ok, f = send("POST", API_URL, bearer(got["access_token"]), b'{"model": "x"}')
+        self.assertFalse(ok)
+        self.assertIn(b"credential not pinned", f.response.content)
+        self.assertNotIn(a.encode(), f.response.content)
+
+    def test_g_unrewritable_response_502(self):
+        ok, f = raw_send("POST", TOKEN_URL, {"content-type": "application/json"},
+                         b'{"grant_type": "refresh_token"}', resp_body=b"access_token=" + tok("vlt-form").encode(),
+                         resp_headers={"content-type": "application/x-www-form-urlencoded"})
+        self.assertEqual(f.response.status_code, 502)
+        self.assertNotIn(b"vlt-form", f.response.content)
+        a = tok("vlt-embedded")
+        ok, f = raw_send("POST", TOKEN_URL, {}, b"{}", resp_body=json.dumps(
+            {"access_token": a, "msg": "token " + a}).encode())
+        self.assertEqual(f.response.status_code, 502)
+        # gzip-encoded JSON is decoded, rewritten and re-encoded
+        import gzip
+        a = tok("vlt-gzip")
+        ok, f = raw_send("POST", TOKEN_URL, {}, b"{}", resp_body=gzip.compress(
+            json.dumps({"access_token": a}).encode()),
+            resp_headers={"content-type": "application/json", "content-encoding": "gzip"})
+        self.assertEqual(f.response.status_code, 200)
+        self.assertEqual(f.response.headers["content-encoding"], "gzip")
+        self.assertNotIn(a, f.response.text)
+        self.assertEqual(int(f.response.headers["content-length"]), len(f.response.raw_content))
+        # an error response without tokens passes unchanged
+        ok, f = raw_send("POST", TOKEN_URL, {}, b"{}", status=400, resp_body=b'{"error": "invalid_grant"}')
+        self.assertEqual((f.response.status_code, f.response.content), (400, b'{"error": "invalid_grant"}'))
+
+    def test_g2_proxy_refusal_not_rewritten(self):
+        # the proxy's own 403 on a token endpoint keeps its reason (it isn't a token response)
+        ok, f = send("POST", TOKEN_URL, {}, b"{}", target="fronting.example")
+        self.assertFalse(ok)
+        A.response(f)
+        self.assertEqual(f.response.status_code, 403)
+        self.assertIn(b"domain fronting", f.response.content)
+
+    def test_h_token_endpoint_never_streamed(self):
+        a = tok("vlt-sse")
+        ok, f = raw_send("POST", TOKEN_URL, {}, b"{}", resp_body=json.dumps({"access_token": a}).encode(),
+                         resp_headers={"content-type": "text/event-stream"})
+        self.assertFalse(f.response.stream)
+        self.assertEqual(f.response.status_code, 200, "rewritten, not refused as streamed")
+        self.assertNotIn(a, f.response.text)
+        ok, f = raw_send("POST", API_URL, {}, b'{"model": "x"}', resp_body=b"data: {}\n\n",
+                         resp_headers={"content-type": "text/event-stream"})
+        self.assertTrue(f.response.stream, "other SSE is still streamed")
+
+    def test_i_vault_off_passes_tokens_but_keeps_swapping(self):
+        a, _, got = self.login("six")
+        audit.VAULT_ON = False
+        b = tok("vlt-off")
+        window(True)
+        ok, f = refresh({"grant_type": "authorization_code", "code": "c" * 40}, {"access_token": b})
+        window(False)
+        self.assertEqual(json.loads(f.response.content)["access_token"], b, "off: as before")
+        ok, f = send("POST", API_URL, bearer(got["access_token"]), b'{"model": "x"}')
+        self.assertTrue(ok)
+        self.assertEqual(f.request.headers["authorization"], f"Bearer {a}")
+
+    def test_j_static_secret(self):
+        gh = "ghp_" + "S" * 36
+        write_secret("GH", ["api.github.com"], gh)
+        ok, f = send("GET", "https://api.github.com/user", bearer("portunus-secret-GH"))
+        self.assertTrue(ok)
+        self.assertEqual(f.request.headers["authorization"], f"Bearer {gh}")
+        self.assertEqual(f.metadata["substituted"], [{"kind": "secret", "name": "GH"}])
+        basic = "Basic " + base64.b64encode(b"x-access-token:portunus-secret-GH").decode()
+        ok, f = send("GET", "https://api.github.com/user", {"authorization": basic})
+        self.assertEqual(base64.b64decode(f.request.headers["authorization"][6:]),
+                         b"x-access-token:" + gh.encode())
+        # another host, even an allowed one: left alone
+        ok, f = send("GET", "https://github.com/o/r", bearer("portunus-secret-GH"))
+        self.assertEqual(f.request.headers["authorization"], "Bearer portunus-secret-GH")
+        # never changes the verdict: a write strict refuses stays refused, and log mode's
+        # would-deny forwards the placeholder only
+        ok, f = send("POST", "https://api.github.com/gists", bearer("portunus-secret-GH"), b"{}")
+        self.assertFalse(ok)
+        set_mode("log")
+        ok, f = send("POST", "https://api.github.com/gists", bearer("portunus-secret-GH"), b"{}")
+        self.assertTrue(ok)
+        self.assertEqual(f.request.headers["authorization"], "Bearer portunus-secret-GH")
+        set_mode("strict")
+        # an unreadable secret file: no substitution
+        write_secret("GH", ["api.github.com"], "line\nbreak")
+        ok, f = send("GET", "https://api.github.com/user", bearer("portunus-secret-GH"))
+        self.assertEqual(f.request.headers["authorization"], "Bearer portunus-secret-GH")
+
+    def test_k_static_secret_counts_as_pinned(self):
+        key = "sk-ant-api03-" + "K" * 80
+        write_secret("AK", ["api.anthropic.com"], key)
+        ok, f = send("POST", API_URL, {"x-api-key": "portunus-secret-AK"}, b'{"model": "x"}')
+        self.assertTrue(ok, f.response and f.response.content)
+        self.assertEqual(f.request.headers["x-api-key"], key)
+        # the substituted key is trusted, an extra credential next to it is not
+        ok, f = send("POST", API_URL, {"x-api-key": "portunus-secret-AK", **bearer(tok("vlt-extra"))},
+                     b'{"model": "x"}')
+        self.assertFalse(ok)
+        # the same key typed in directly is not pinned
+        self.assertFalse(send("POST", API_URL, {"x-api-key": key}, b'{"model": "x"}')[0])
+
+    def test_l_websocket_reevaluation_keeps_trust(self):
+        write_secret("OK", ["chatgpt.com"], "sk-proj-" + "W" * 60)
+        up = {"upgrade": "websocket", "connection": "Upgrade",
+              "authorization": "Bearer portunus-secret-OK"}
+        ok, f = send("GET", "https://chatgpt.com/backend-api/codex/responses", up)
+        self.assertTrue(ok)
+        self.assertEqual(audit._evaluate(f)[0], True, "websocket_message re-evaluation still passes")
+
+    def test_z_nothing_real_in_the_log(self):
+        logged = ""
+        for p in (LOG, LOG + ".1", LOG + ".2"):
+            if os.path.exists(p):
+                with open(p) as fh:
+                    logged += fh.read()
+        for t in ("vlt-", "ghp_SSS", "KKKKKKKK", "WWWWWWWW", "portunus-secret-GH\""):
+            self.assertNotIn(t, logged)
+        self.assertIn('"type": "vault"', logged)
+        self.assertIn('"event": "issued"', logged)
+        self.assertIn('"substituted"', logged)
+        self.assertNotIn('"addon_error"', logged)
+        vault_file = os.path.join(STATE, "vault.json")
+        self.assertEqual(os.stat(vault_file).st_mode & 0o777, 0o600)
+        with open(os.path.join(STATE, "pins.json")) as fh:
+            self.assertNotIn("vlt-", fh.read())
 
 
 if __name__ == "__main__":

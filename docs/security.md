@@ -212,6 +212,62 @@ nothing.
 The agents are told the same: explain what failed and why the task needs it, and suggest a
 rule only when the refusal points to a missing one.
 
+### Approving a refused destination
+
+Two ways to add the missing rule without reading the log yourself:
+
+```sh
+sandbox denied --pick [N]   # numbered refusals with the narrowest rule; pick, then 30m or permanent
+sandbox approve             # while it runs: hold such requests until you answer (strict mode)
+```
+
+`denied --pick` lists the distinct refusals in the last N log lines (default 5000) that a
+rule would fix, newest first, each with the narrowest rule `proxy/approve.py` proposes: an
+unknown host gets `HOST GET,HEAD`; a method or path refused on a known host gets that method
+and the path, or its first one or two segments plus `/**` when it is longer (`POST
+/o/r/git-receive-pack` -> `github.com POST /o/r/**`). It never proposes `*` methods; edit
+the rule yourself (`sandbox allow`) if you want more. Refusals no rule changes (IP literals,
+other ports, private addresses and DNS failures, credential not pinned, model API guard,
+domain fronting, upload limits) are listed apart, unnumbered. You type the numbers and a
+duration (Enter: 30 min, `p`: permanent), and each rule goes through `sandbox allow`
+(validated by the proxy's parser, written atomically to `policy/local.policy`). Hostnames and
+paths come from the agent's requests: they are printed with control characters removed.
+
+`sandbox approve` is a watcher you run in a spare terminal. While it runs, it keeps
+`policy/approve-window` open (an epoch second, rewritten every 10 s to now + 30 s, removed
+when it exits; the proxy treats a missing, malformed, past, or more than 120 s ahead value as
+closed and reads it on every check). While the window is open and the mode is strict, the
+proxy **holds** a request that only a missing rule refuses, instead of refusing it:
+
+- What may be held: an upstream connection to a *hostname* on port 443 that isn't in the
+  policy, and an https request on 443 that `Policy.check` refuses (host or method/path not
+  listed). Never held: IP literals, other ports, plain http, raw TCP, private addresses and
+  DNS failures (the name isn't even resolved while held), credentials that aren't pinned, the
+  model API guard, a Host that doesn't match the SNI or connection target, suspicious paths,
+  methods no rule can name, the healthcheck, `sandbox-mode.invalid`, and anything in log mode.
+- The proxy logs a `held` record (host, port, method, path without the query, reason, a
+  random id), then re-reads the policy every 0.5 s for up to `SANDBOX_APPROVE_HOLD_SECONDS`
+  (default 30, 1-120; `sandbox up proxy` after changing it). If a rule now allows it, it logs
+  `held-allowed` and the request continues; when the time is up, the window closes or the
+  client goes away, it is refused exactly as before (the `blocked` / `http` record carries
+  `"held": true` and the outcome).
+- A hold only delays: afterwards the proxy evaluates the connection or request again from
+  scratch (address check, identity, pinning, model API guard), so approving a rule never
+  skips a check. At most 8 requests are held at once, 3 per host; beyond that they are
+  refused right away (`"hold": "not held: ..."` in the record).
+- The watcher tails the audit log for `held` records and shows each with the proposed rule:
+  `y` allows it for 30 minutes, `p` permanently, `e` lets you type another rule (checked
+  before it is written), `n` or Enter skips it. It rings the terminal bell, and on macOS also
+  posts a notification (the request's text is passed to `osascript` only as an argument,
+  never as script). Requests held while you answer wait their turn; one that is no longer
+  held is still shown, since the rule helps the agent's retry.
+
+The sandbox can't open the window or answer: `policy/` is not mounted in it at all, and the
+proxy mounts it read-only, so only the host writes `approve-window` and `local.policy`. The
+agent only sees a request that takes longer (up to the hold time) before it succeeds or gets
+the usual refusal. Without `sandbox approve` running, nothing is held and refusals are
+immediate, as before.
+
 Claude's WebSearch runs on Anthropic's servers and works in strict mode; only opening the
 results goes through this list. Codex's web search does not work in strict mode: Codex 0.173
 sends it to `chatgpt.com/backend-api/codex/alpha/search`, whose `open` command makes OpenAI

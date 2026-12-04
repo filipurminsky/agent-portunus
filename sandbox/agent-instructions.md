@@ -49,6 +49,12 @@ whatever you try, and there is no workaround to find.
   - Telemetry or error reporting that fails: expected, needs no action; don't mention it
     unless it breaks the task.
 
+  The user may be approving such requests live (`sandbox approve` on their computer): then a
+  request to a host or path that isn't in the policy can hang for up to 30 seconds before it
+  works or is refused. Don't cancel it early or retry it in a loop. If it is still refused,
+  name the exact host (and method and path) in your reply, so the user can approve it there
+  or with `sandbox denied --pick`. You can't approve anything yourself.
+
   Then continue with what you can do, or stop if the task can't proceed.
 
 ## git and GitHub

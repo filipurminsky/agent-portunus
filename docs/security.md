@@ -229,10 +229,68 @@ sandbox pins clear       # forget all pins (restarts the proxy); then log in aga
   themselves. A code exchange, a refresh with someone else's token, or a refresh request with
   any extra credential field returns tokens that are refused.
 - **Stored:** only SHA-256 hashes, in `state/pins.json` (0600, mounted into the proxy only).
-  Tokens are never written to disk or the log; log records show the first 12 hex digits of
-  the hash. Pins unused for 60 days expire.
+  Log records show the first 12 hex digits of the hash. Pins unused for 60 days expire.
+  Tokens never go to the log; with the credential vault on (below), the real tokens are kept
+  in `state/vault.json`, also proxy-only.
 
 For a 403 "credential not pinned", see [first login and recovery](setup.md#first-login-and-recovery).
+
+## Credential vault and secrets
+
+Pinning stops the agent from using *someone else's* account. The vault stops it from holding
+*yours*: a token the agent can read is a token a prompt injection can try to carry out (log
+mode, a model reply, a commit). With the vault on, the sandbox only ever holds placeholders;
+the proxy adds the real credential on the way out.
+
+```sh
+SANDBOX_CREDENTIAL_VAULT=1 sandbox up proxy   # set it on every `sandbox up` (e.g. in your shell profile)
+sandbox pins                                  # pins, then vault entries (hash, family, host, last use)
+
+printf '%s' "$TOKEN" | sandbox secret set GH api.github.com   # or type it: read without echo
+sandbox secret list                           # names, placeholders and hosts, never values
+sandbox secret rm GH
+```
+
+**Vault (Claude Code and Codex logins), off by default for now.** When a token endpoint
+(Claude's or Codex's OAuth token URL, the Console API-key endpoint) answers, the proxy pins the
+tokens as before, stores them in `state/vault.json` (0600, proxy-only) and rewrites the JSON
+so the client gets placeholders, every other field unchanged. A placeholder looks like the
+token it stands for, so clients keep working: a JWT keeps its header and claims (expiry,
+account id) and gets a random signature; an opaque token keeps its prefix (`sk-ant-oat01-`,
+`sk-proj-`, ...) followed by `ptn` and at least 43 random characters. When a request carries a
+placeholder in `Authorization`, a cookie or an API-key header, or as the `refresh_token` /
+`subject_token` of a token refresh, the proxy swaps in the real value, but only:
+
+- toward the provider that issued it (Anthropic: `anthropic.com`, `claude.ai`, `claude.com`;
+  OpenAI: `openai.com`, `chatgpt.com`), anywhere else it stays a worthless placeholder;
+- on https port 443 with Host, TLS SNI and connection target all agreeing (no fronting);
+- when the strict policy allows the request: a request it refuses, including what log mode
+  forwards as `would-deny`, goes out with the placeholder;
+- never in request bodies other than that refresh field, nor in URLs or WebSocket messages
+  (a provider could echo them back to the agent).
+
+The swapped-in token still has to be pinned, so the login rules above are unchanged. A token
+response the proxy can't parse and rewrite is refused with a 502, and token responses are never
+streamed, so a real token can't slip through. Existing logins migrate on their next refresh:
+the client sends its real refresh token (pinned), and gets placeholders back. Placeholders
+unused for 60 days expire (log in again). Turning the vault off stops new placeholders; the ones
+already issued keep working. `sandbox pins clear` empties the vault too. Any value other than
+`0`/`1` (or `on`/`off`, `true`/`false`) means off, with a `vault` warning record in the log.
+
+**Secrets (any other host).** `sandbox secret set NAME HOST...` stores a credential in
+`secrets/NAME` on your computer (0700 dir, 0600 file), mounted read-only into the proxy only.
+The agent writes `portunus-secret-NAME` where the credential goes: a whole header value, after
+`Bearer ` (or another scheme), as user or password of Basic auth, or in an API-key header. The
+proxy substitutes it only on requests to the listed hosts (`*.example.com` means any
+subdomain, as in the policy) that the policy allows, with the same Host/SNI/target check. A
+secret doesn't open anything: to let the agent push with a GitHub token you still need to
+`sandbox allow` the write. A host-provided secret counts as pinned on Anthropic/OpenAI hosts
+(e.g. an API key for `api.anthropic.com`). Changes apply live; an unreadable or invalid file is
+skipped (logged as `vault_error`).
+
+The audit log never shows values or placeholders: records say `"substituted": [{"kind":
+"vault", "sha256": "<12 hex>"}]` or `{"kind": "secret", "name": "GH"}`, and the header a value
+went into is redacted. `FLOW_FILE` captures are unredacted and contain the real values.
 
 ## Model API guard
 
@@ -277,8 +335,8 @@ Full-fidelity capture (large: hundreds of MB from one plugin install) is opt-in:
 `FLOW_FILE=+/logs/flows.mitm sandbox up`, then browse with `sandbox web`. **This file is
 unredacted**: it contains OAuth and API tokens. Delete it when done.
 
-`logs/`, `ca/` and `state/` are kept at 0700 and their files at 0600 (except the public CA
-cert), and all three are gitignored. The proxy rotates the log at 100 MB and keeps 5 old files
+`logs/`, `ca/`, `state/` and `secrets/` are kept at 0700 and their files at 0600 (except the
+public CA cert), and all four are gitignored. The proxy rotates the log at 100 MB and keeps 5 old files
 (`http-audit.jsonl.1` is the newest). Change this with `AUDIT_ROTATE_MB` and `AUDIT_KEEP` in
 `docker-compose.yml`. `sandbox logs`, `denied` and `policy-report` read only the current file.
 
@@ -293,7 +351,11 @@ cert), and all three are gitignored. The proxy rotates the log at 100 MB and kee
    secrets, and checking it out or building it runs its hooks, build scripts and editor or
    agent config on your Mac. `out` and `git-push` list such files, as a pointer, not a review.
 2. Anything inside the sandbox is readable by the agent, including the Claude/Codex tokens in
-   the volumes. Company and personal logins share one sandbox. If you need them separated, run
+   the volumes, unless the [credential vault](#credential-vault-and-secrets) is on: then they
+   hold placeholders, and the real tokens stay in the proxy's `state/vault.json` (logins made
+   before turning it on switch over at their next refresh). Even then the agent can use your
+   logins through the proxy, just not take them elsewhere. Company and personal logins share
+   one sandbox. If you need them separated, run
    a second copy of this checkout with its own `COMPOSE_PROJECT_NAME`, e.g.
    `COMPOSE_PROJECT_NAME=agent-portunus-personal sandbox up`
    (set it every time, e.g. in a shell alias; if using bind mode also use a separate `SANDBOX_DIR`). The project name keeps containers, volumes

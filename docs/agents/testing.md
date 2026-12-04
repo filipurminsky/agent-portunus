@@ -3,10 +3,13 @@
 ## Fast checks (no stack needed)
 
 ```sh
-python3 proxy/test_policy.py          # policy engine + shipped-policy expectations
+python3 proxy/test_policy.py          # policy engine + shipped-policy expectations (+ test_vault.py)
 bash -n bin/sandbox                   # wrapper syntax
 shellcheck -S warning bin/sandbox bin/selftest.sh sandbox/entrypoint.sh sandbox/sync-dotfiles sandbox/push-help sandbox/yazi-tmux-popup
 python3 proxy/policy.py --check policy/strict.policy   # no Docker at all
+# The addon hook tests (pinning, vault) need mitmproxy at the proxy image's version:
+#   uv venv /tmp/mitm && VIRTUAL_ENV=/tmp/mitm uv pip install mitmproxy==12.3.1
+#   TEST_POLICY=policy/strict.policy /tmp/mitm/bin/python -I -B -W ignore proxy/test_audit.py
 # These two run the proxy's Python in a container: they need a Docker daemon (Colima: VM up)
 bin/sandbox policy-check              # validate strict.policy + local.policy (rules per group, errors)
 bin/sandbox policy-test POST https://github.com/o/r/git-receive-pack   # expect DENY

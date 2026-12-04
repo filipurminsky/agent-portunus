@@ -131,6 +131,10 @@ for f in sorted(glob.glob("/addon/*.py")):
     st_is "$who: no-new-privileges" "$(jq -r '.[0].HostConfig.SecurityOpt // [] | any(startswith("no-new-privileges"))' <<<"$j")" true
   done
   st_is "proxy: read-only root filesystem" "$(jq -r '.[0].HostConfig.ReadonlyRootfs' <<<"$pj")" true
+  # Host-provided secrets (sandbox secret): read-only, proxy only (the sandbox's mounts are
+  # checked against an allowlist below).
+  st_is "proxy: secrets/ mounted read-only at /secrets" \
+    "$(jq -r '[.[0].Mounts[] | select(.Destination == "/secrets") | (.Source | endswith("/secrets")) and (.RW | not)] | . == [true]' <<<"$pj")" true
   st_is "sandbox: pids/memory limits set" \
     "$(jq -r '.[0].HostConfig | (.PidsLimit // 0) > 0 and (.Memory // 0) > 0' <<<"$sj")" true
 
@@ -174,7 +178,8 @@ for f in sorted(glob.glob("/addon/*.py")):
   esac
 
   # Host-side secrets: owner-only.
-  for f in logs:700 ca:700 state:700 logs/http-audit.jsonl:600 ca/mitmproxy-ca.pem:600 state/pins.json:600; do
+  for f in logs:700 ca:700 state:700 secrets:700 logs/http-audit.jsonl:600 ca/mitmproxy-ca.pem:600 \
+           state/pins.json:600 state/vault.json:600; do
     [[ -e "${f%:*}" ]] || continue
     got=$(stat -c %a "${f%:*}" 2>/dev/null || stat -f %Lp "${f%:*}")
     st_is "${f%:*} is mode ${f#*:}" "$got" "${f#*:}"

@@ -1,4 +1,5 @@
-"""Unit tests for policy.py, redact.py, pins.py, apiguard.py, uploads.py, approve.py. Run: python3 test_policy.py  (or `sandbox policy-test-suite`)."""
+"""Unit tests for policy.py, redact.py, pins.py, apiguard.py, uploads.py, approve.py and
+(imported from test_vault.py) vault.py. Run: python3 test_policy.py  (or `sandbox policy-test-suite`)."""
 import contextlib
 import io
 import os
@@ -15,6 +16,7 @@ import pins as N  # noqa: E402
 import apiguard as G  # noqa: E402
 import uploads as U  # noqa: E402
 import approve as A  # noqa: E402
+from test_vault import *  # noqa: E402,F401,F403  (vault.py tests run with these)
 
 SAMPLE = """
 [github]

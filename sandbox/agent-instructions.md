@@ -72,6 +72,19 @@ whatever you try, and there is no workaround to find.
 - If you work in several git worktrees, list every branch you committed to.
 - Never commit credentials, tokens or keys, not even in a commit you remove later:
   `sandbox git-push` scans every commit (and its message) and refuses to push them.
+
+## Credentials: placeholders
+
+- The Claude / Codex tokens in this sandbox may be **placeholders** (an opaque token with
+  `ptn` after its prefix, or a JWT whose signature starts with `ptn`): the proxy swaps in the
+  real token on requests to the provider that issued it. That is expected; they work as they
+  are. Don't look for the real tokens, try to decode or print them, or send them anywhere else.
+- The user may have stored credentials for other hosts on their computer. Use one by writing
+  `portunus-secret-NAME` where the credential goes in a request header (`Authorization: Bearer
+  portunus-secret-NAME`, Basic auth user or password, `x-api-key: portunus-secret-NAME`). The
+  proxy substitutes it only on https requests to the hosts the user set for it, and only when
+  the policy allows the request (in a URL or body it stays as written). If one doesn't work, say
+  so and ask the user (`sandbox secret list` on their computer); don't try other ways in.
 - Don't change `user.name` / `user.email`: the user set them for each repository.
 - Private repositories arrive via the user (`sandbox in`), as `origin/*` branches. To get
   newer upstream commits, ask the user to run `sandbox in` again, then rebase on `origin/main`.

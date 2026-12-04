@@ -3,11 +3,11 @@
 ## Fast checks (no stack needed)
 
 ```sh
-python3 proxy/test_policy.py          # policy engine + shipped-policy expectations
+python3 proxy/test_policy.py          # policy engine + shipped-policy expectations (+ test_vault.py)
 bash -n bin/sandbox                   # wrapper syntax
 shellcheck -S warning bin/sandbox bin/selftest.sh sandbox/entrypoint.sh sandbox/sync-dotfiles sandbox/push-help sandbox/yazi-tmux-popup
 python3 proxy/policy.py --check policy/strict.policy   # no Docker at all
-# Through-the-hooks tests (pinning, hold-and-approve) without Docker: a venv with the
+# Through-the-hooks tests (pinning, hold-and-approve, vault) without Docker: a venv with the
 # mitmproxy version from proxy/Dockerfile's FROM tag
 uv venv /tmp/mitm-venv && VIRTUAL_ENV=/tmp/mitm-venv uv pip install mitmproxy==12.3.1
 TEST_POLICY=policy/strict.policy /tmp/mitm-venv/bin/python -I -B -W ignore proxy/test_audit.py

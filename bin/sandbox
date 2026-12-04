@@ -263,11 +263,12 @@ compose() {
 }
 
 # Logs hold full request metadata (and bodies with AUDIT_BODIES=1); ca/ holds the CA private
-# key. Owner-only, except the public cert that is mounted into the sandbox.
+# key; state/vault.json and secrets/ hold real credentials. Owner-only, except the public cert
+# that is mounted into the sandbox.
 harden_perms() {
   local f
-  chmod 700 logs ca state || echo "warning: could not chmod 700 logs ca state" >&2
-  for f in logs/*.jsonl logs/*.mitm ca/*.pem ca/*.p12 state/*.json; do
+  chmod 700 logs ca state secrets || echo "warning: could not chmod 700 logs ca state secrets" >&2
+  for f in logs/*.jsonl logs/*.mitm ca/*.pem ca/*.p12 state/*.json secrets/*; do
     [[ -f "$f" && ! -L "$f" ]] || continue
     if [[ "$f" == ca/mitmproxy-ca-cert.pem ]]; then chmod 644 "$f"; else chmod 600 "$f"; fi \
       || echo "warning: could not chmod $f" >&2
@@ -276,7 +277,7 @@ harden_perms() {
 
 init() {
   validate_sandbox_dir
-  mkdir -p logs ca state "$HOME/.config/nvim" "$HOME/.config/tmux" "$HOME/.config/lazygit"
+  mkdir -p logs ca state secrets "$HOME/.config/nvim" "$HOME/.config/tmux" "$HOME/.config/lazygit"
   if [[ ! -s ca/mitmproxy-ca-cert.pem ]]; then
     echo "Generating proxy CA in $ROOT/ca ..."
     # As the host user: on Linux a root-owned key would be unreadable to the proxy, which runs
@@ -471,23 +472,107 @@ window_state() {
   else echo closed; fi
 }
 
+# Credential vault (proxy/vault.py): real tokens behind the placeholders the sandbox holds.
+# Never prints values or placeholders: counts, families, hash prefixes and times only.
+vault_count() {
+  [[ -s state/vault.json ]] || { echo 0; return; }
+  jq -r '.entries | length' state/vault.json 2>/dev/null || echo "? (unreadable state/vault.json)"
+}
+
+vault_list() {
+  [[ -s state/vault.json ]] || { echo "Credential vault: empty."; return; }
+  echo "Credential vault ($(vault_count) entries; SHA256 = the real token's, as in the pin list):"
+  { printf 'SHA256\tFAMILY\tHOST\tISSUED\tLAST USED\n'
+    jq -r '.entries | to_entries | map(.value) | sort_by(.first)[]
+           | [(.real_sha256 // "?")[0:12], .family, .host,
+              (.first | todate), (.last | todate)] | @tsv' state/vault.json
+  } | column -t -s $'\t'
+}
+
 pins_cmd() {
   case "${1:-}" in
     "")
       echo "Login window: $(window_state)"
-      if [[ ! -s state/pins.json ]]; then echo "No pinned credentials (sandbox login)."; return; fi
-      { printf 'SHA256\tHOW\tHOST\tFIRST\tLAST USED\n'
-        jq -r '.pins | to_entries | sort_by(.value.first)[]
-               | [.key[0:12], .value.how, .value.host,
-                  (.value.first | todate), (.value.last | todate)] | @tsv' state/pins.json
-      } | column -t -s $'\t' ;;
+      if [[ ! -s state/pins.json ]]; then echo "No pinned credentials (sandbox login)."
+      else
+        { printf 'SHA256\tHOW\tHOST\tFIRST\tLAST USED\n'
+          jq -r '.pins | to_entries | sort_by(.value.first)[]
+                 | [.key[0:12], .value.how, .value.host,
+                    (.value.first | todate), (.value.last | todate)] | @tsv' state/pins.json
+        } | column -t -s $'\t'
+      fi
+      echo; vault_list ;;
     clear)
-      # The proxy holds pins in memory: stop it, remove the file, start it again.
+      # The proxy holds pins and the vault in memory: stop it, remove the files, start it again.
       compose stop proxy >/dev/null
-      rm -f state/pins.json
+      rm -f state/pins.json state/vault.json
       compose up -d --wait proxy
-      echo "All pins removed. Authenticated AI requests are refused until: sandbox login" ;;
+      echo "All pins and vaulted credentials removed. Authenticated AI requests are refused until: sandbox login" ;;
     *) die "usage: sandbox pins [clear]" ;;
+  esac
+}
+
+# Host-provided secrets (proxy/vault.py SecretStore): secrets/NAME, read-only in the proxy,
+# never in the sandbox. The agent writes portunus-secret-NAME; the proxy substitutes the value
+# toward HOSTs only. Same host syntax as the policy (mirrors policy.py's _HOST_RE).
+SECRET_HOST_RE='^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+
+secret_cmd() {
+  local sub="${1:-list}" name h value hosts_json f
+  shift || true
+  mkdir -p secrets; chmod 700 secrets
+  case "$sub" in
+    set)
+      name="${1:-}"; shift || true
+      [[ "$name" =~ ^[A-Za-z0-9_]{1,40}$ && $# -ge 1 ]] || die "usage: sandbox secret set NAME HOST [HOST...]   (NAME: A-Z a-z 0-9 _, at most 40; value from stdin)"
+      hosts_json="[]"
+      for h in "$@"; do
+        h=$(lower "$h"); h="${h%.}"
+        [[ "$h" =~ $SECRET_HOST_RE && ! "${h##*.}" =~ ^[0-9]+$ ]] \
+          || die "Invalid host '$h' (a host name, *.example.com for subdomains; no IPs, no ports)."
+        hosts_json=$(jq -c --arg h "$h" '. + [$h]' <<<"$hosts_json")
+      done
+      if [[ -t 0 ]]; then
+        IFS= read -rs -p "Value for $name (not echoed): " value || true; echo >&2
+      else
+        IFS= read -r value || [[ -n "$value" ]] || true
+      fi
+      value="${value%$'\r'}"
+      [[ -n "$value" ]] || die "Empty value: nothing saved."
+      [[ ${#value} -le 8192 ]] || die "Value longer than 8192 characters: nothing saved."
+      # What the proxy accepts in a header: visible ASCII and space (no line breaks).
+      ! printf '%s' "$value" | LC_ALL=C grep -q '[^ -~]' \
+        || die "Value has characters other than visible ASCII and space: nothing saved."
+      f="secrets/.$name.tmp"
+      add_cleanup "$f"
+      # Through stdin, not argv: other processes on the host could read the command line.
+      ( umask 077; printf '%s' "$value" | jq -Rs --argjson h "$hosts_json" '{hosts: $h, value: .}' > "$f" )
+      chmod 600 "$f"
+      mv -f "$f" "secrets/$name"
+      value=""
+      echo "Saved secrets/$name for: $(jq -r 'join(" ")' <<<"$hosts_json")"
+      echo "In the sandbox, use this placeholder where the credential goes (a header: bare,"
+      echo "after Bearer, in Basic user:password, or x-api-key style):"
+      echo "  portunus-secret-$name"
+      echo "The proxy substitutes it only on https requests to those hosts that the policy allows." ;;
+    list)
+      if [[ -z "$(find secrets -maxdepth 1 -type f ! -name '.*' 2>/dev/null)" ]]; then
+        echo "No secrets (sandbox secret set NAME HOST...)."; return
+      fi
+      { printf 'NAME\tPLACEHOLDER\tHOSTS\n'
+        for f in secrets/*; do
+          [[ -f "$f" && ! -L "$f" ]] || continue
+          printf '%s\tportunus-secret-%s\t%s\n' "${f#secrets/}" "${f#secrets/}" \
+            "$(jq -r '.hosts | join(" ")' "$f" 2>/dev/null || echo "? (unreadable: not substituted)")"
+        done
+      } | sanitize | column -t -s $'\t' ;;
+    rm)
+      name="${1:-}"
+      [[ "$name" =~ ^[A-Za-z0-9_]{1,40}$ && $# -eq 1 ]] || die "usage: sandbox secret rm NAME"
+      [[ -e "secrets/$name" ]] || die "No secret named $name."
+      rm -f "secrets/$name"
+      echo "Removed secrets/$name (the proxy stops substituting it right away)." ;;
+    *) die "usage: sandbox secret [list | set NAME HOST [HOST...] | rm NAME]" ;;
   esac
 }
 
@@ -2053,7 +2138,7 @@ colima_dir() {
 vm_mounts() {
   [[ "$SANDBOX_WORKSPACE" != bind ]] || printf '%s\tw\n' "$SANDBOX_DIR"
   printf '%s\tw\n' "$ROOT/ca" "$ROOT/logs" "$ROOT/state"
-  printf '%s\tro\n' "$ROOT/policy" "$ROOT/proxy" \
+  printf '%s\tro\n' "$ROOT/policy" "$ROOT/proxy" "$ROOT/secrets" \
     "$HOME/.config/nvim" "$HOME/.config/tmux" "$HOME/.config/lazygit"
   # The whole yazi dir (VM mounts are directories); containers still get only YAZI_ENTRIES.
   [[ ! -d "$HOME/.config/yazi" ]] || printf '%s\tro\n' "$HOME/.config/yazi"
@@ -2164,7 +2249,7 @@ vm_cmd() {
       other=$(project_dirs "" env -u DOCKER_CONTEXT -u DOCKER_HOST | grep -xF "$ROOT" || true)
       [[ -z "$other" ]] || die "The stack is running on another Docker daemon (Docker Desktop?). Stop it there first:
   DOCKER_CONTEXT=$(env -u DOCKER_CONTEXT docker context show) bin/sandbox down"
-      mkdir -p logs ca state "$HOME/.config/nvim" "$HOME/.config/tmux" "$HOME/.config/lazygit"
+      mkdir -p logs ca state secrets "$HOME/.config/nvim" "$HOME/.config/tmux" "$HOME/.config/lazygit"
       f="$(colima_dir)/$VM_PROFILE/colima.yaml"
       mkdir -p "${f%/*}"
       vm_config > "$f.tmp" && mv -f "$f.tmp" "$f"
@@ -2298,7 +2383,16 @@ Egress policy (policy/strict.policy, shipped + policy/local.policy, yours, gitig
 Credential pinning (Anthropic/OpenAI hosts accept only your own pinned logins):
   login [MIN|close]        open a login window (default 5 min): credentials used meanwhile
                            are pinned; log in / start claude or codex, then: login close
-  pins [clear]             list pinned credential hashes; clear = remove all (restarts proxy)
+  pins [clear]             list pinned credential hashes and vaulted credentials (hashes,
+                           families, last use); clear = remove all of both (restarts proxy)
+
+Secrets for other hosts (the sandbox gets a placeholder, the proxy adds the value):
+  secret set NAME HOST [HOST...]
+                           store a credential (read from stdin, not echoed) in secrets/NAME;
+                           the agent writes portunus-secret-NAME in a header, the proxy
+                           substitutes it on https requests to HOST (*.example.com: any
+                           subdomain) that the policy allows. Never in the sandbox
+  secret list | rm NAME    names and hosts only / remove one (applies live)
 
 Environment:
   SANDBOX_WORKSPACE=volume|bind  volume (default): daemon-local named volume, no host workspace
@@ -2322,6 +2416,10 @@ Environment:
                     recorded owner (made before ownership tracking); once, e.g. with status
   SANDBOX_VM_CPUS / SANDBOX_VM_MEMORY (GiB) / SANDBOX_VM_DISK (GiB)
                     applied by vm start (defaults 6 / 16 / 100; the disk can only grow)
+  SANDBOX_CREDENTIAL_VAULT=1  with up: Claude / Codex logins hand the sandbox placeholders;
+                    the real tokens stay in state/vault.json, proxy only (default 0: off; any
+                    other value is off with a warning in the audit log). Off still swaps the
+                    placeholders already issued
   AUDIT_BODIES=1    with up: also log request/response bodies (default: metadata only)
   FLOW_FILE=/logs/flows.mitm   with up: record full flows for "sandbox web". UNREDACTED: tokens,
                     API keys and bodies are written to logs/; delete the file when done
@@ -2349,11 +2447,13 @@ case "$cmd" in
            echo "egress mode: $(current_mode)"
            show_temporary
            echo "credential pins: $(pin_count), login window $(window_state)"
+           echo "credential vault: $(vault_count) entries; secrets: $(find secrets -maxdepth 1 -type f ! -name '.*' 2>/dev/null | wc -l | tr -d ' ')"
            if [[ -n "${SANDBOX_GIT_GUARD:-}" ]]; then echo "shell git guard: on (git refuses to run in $SANDBOX_DIR)"
            else echo "shell git guard: off in this shell (eval \"\$(sandbox shell-init)\" in ~/.zshrc; see sandbox help)"; fi ;;
   shell-init) shell_init "$@" ;;
   login)   login_window "$@" ;;
   pins)    pins_cmd "$@" ;;
+  secret)  secret_cmd "$@" ;;
   mode)
     if [[ -z "${1:-}" ]]; then echo "egress mode: $(current_mode)"; exit 0; fi
     case "$1" in

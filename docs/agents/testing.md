@@ -7,6 +7,10 @@ python3 proxy/test_policy.py          # policy engine + shipped-policy expectati
 bash -n bin/sandbox                   # wrapper syntax
 shellcheck -S warning bin/sandbox bin/selftest.sh sandbox/entrypoint.sh sandbox/sync-dotfiles sandbox/push-help sandbox/yazi-tmux-popup
 python3 proxy/policy.py --check policy/strict.policy   # no Docker at all
+# Through-the-hooks tests (pinning, hold-and-approve) without Docker: a venv with the
+# mitmproxy version from proxy/Dockerfile's FROM tag
+uv venv /tmp/mitm-venv && VIRTUAL_ENV=/tmp/mitm-venv uv pip install mitmproxy==12.3.1
+TEST_POLICY=policy/strict.policy /tmp/mitm-venv/bin/python -I -B -W ignore proxy/test_audit.py
 # These two run the proxy's Python in a container: they need a Docker daemon (Colima: VM up)
 bin/sandbox policy-check              # validate strict.policy + local.policy (rules per group, errors)
 bin/sandbox policy-test POST https://github.com/o/r/git-receive-pack   # expect DENY

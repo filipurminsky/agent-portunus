@@ -22,6 +22,8 @@ services:
       # Log mode: most that may go to destinations strict mode would refuse (proxy/uploads.py)
       LOG_UPLOAD_MAX_KB: "${SANDBOX_LOG_UPLOAD_MAX_KB:-1024}"   # one request / connection
       LOG_UPLOAD_HOUR_MB: "${SANDBOX_LOG_UPLOAD_HOUR_MB:-16}"   # all of them, rolling hour
+      # Strict mode, while `sandbox approve` runs: how long a held request waits (1-120 s)
+      APPROVE_HOLD_SECONDS: "${SANDBOX_APPROVE_HOLD_SECONDS:-30}"
       POLICY_DIR: /policy   # mode (log|strict, switched live by `sandbox mode`) + strict.policy
       PIN_STATE_DIR: /state # pins.json: hashes of pinned AI credentials (`sandbox login`)
     volumes:

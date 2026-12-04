@@ -12,6 +12,8 @@ Env:
   POLICY_DIR      directory with "mode", "strict.policy", optional "local.policy" (merged),
                   "pin-window" (default /policy)
   PIN_STATE_DIR   writable, proxy-only directory for pins.json (default /state)
+  APPROVE_HOLD_SECONDS  how long a held request waits for approval (default 30, 1..120;
+                  invalid = default). See approve.py and the Hold addon below.
 
 Credential redaction (redact.py) always applies, whatever AUDIT_BODIES says: values of
 keys like access_token, refresh_token, code, password, api_key, ... in query strings, JSON
@@ -42,6 +44,11 @@ Credential pinning (pins.py): requests to Anthropic/OpenAI hosts may carry only 
 credentials (strict: denied, log: tagged would-deny). Pins are learned inside a login window
 opened from the host (`sandbox login`) and from token refreshes made with pinned tokens.
 
+Hold-and-approve (approve.py): while the host-written $POLICY_DIR/approve-window is open
+(`sandbox approve` runs) and the mode is strict, a refusal that only a missing rule causes is
+held (logged as "held") until the host adds a rule, the window closes, or the hold times out.
+Then the normal evaluation runs from scratch, so a hold never skips a check.
+
 Fail closed: an unexpected exception in any hook kills the flow (or refuses the upstream
 connection) instead of letting traffic through unchecked or unlogged.
 """
@@ -53,6 +60,7 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -64,6 +72,7 @@ from mitmproxy import http, tcp, tls  # noqa: E402
 from mitmproxy.proxy import server_hooks  # noqa: E402
 
 import apiguard  # noqa: E402
+import approve  # noqa: E402
 import pins as pinmod  # noqa: E402
 import policy as pol  # noqa: E402
 import redact  # noqa: E402
@@ -154,6 +163,11 @@ PINS = pinmod.PinStore(os.path.join(STATE_DIR, "pins.json"), on_error=_pins_erro
 WINDOW = pinmod.LoginWindow(os.path.join(POLICY_DIR, "pin-window"))
 # Log mode: limits on what goes to destinations strict mode would refuse (uploads.py).
 UPLOADS = uploads.UploadLimit.from_env(os.path.join(STATE_DIR, "uploads.sqlite3"))
+# Hold-and-approve: the window only the host writes (`sandbox approve`), how long a hold
+# lasts, and the cap on concurrent holds.
+APPROVE = approve.ApproveWindow(os.path.join(POLICY_DIR, approve.WINDOW_NAME))
+HOLD_SECONDS = approve.hold_seconds(os.environ.get("APPROVE_HOLD_SECONDS"))
+HOLDS = approve.HoldSlots()
 # http://sandbox-mode.invalid/ (through the proxy): the proxy itself answers with the egress
 # mode, so the agent can say so when log mode is on (sandbox/agent-instructions.md). Nothing it
 # couldn't find out by trying a host; .invalid never resolves, so no one else can answer.
@@ -291,6 +305,8 @@ _TARGET: dict[str, str] = {}
 _REVOKED: set[str] = set()
 # server connection ids that must not be opened (raw TCP refused before connecting)
 _DENY_SERVER: set[str] = set()
+# server connection id -> how its hold ended, for the "blocked" record (Hold addon)
+_HELD_SERVER: dict[str, dict] = {}
 # client connection ids that sent the container healthcheck probe (its refusal isn't logged)
 _PROBE_CLIENT: set[str] = set()
 HEALTHCHECK_UA = "sandbox-proxy-healthcheck"
@@ -461,6 +477,98 @@ def _pin_learn_request(flow: http.HTTPFlow, host: str) -> None:
         flow.metadata["pin_trust"] = "lineage"
 
 
+async def _hold(stage: str, host: str, port: int, method: str | None, path: str | None,
+                reason: str, refused, gone) -> dict:
+    """Hold a refusal while the approve window is open: log a "held" record, then re-check
+    every HOLD_POLL s until refused() is False (the host added a rule), the window closes,
+    the mode is no longer strict, the client is gone(), or HOLD_SECONDS pass. Decides
+    nothing: the caller's normal evaluation runs afterwards. Returns what to add to the final
+    record."""
+    why = HOLDS.acquire(host)
+    if why:
+        return {"held": False, "hold": why}
+    hid, start, t0 = secrets.token_hex(6), time.time(), time.monotonic()
+    try:
+        _write({"ts": _ts(start), "type": "held", "id": hid, "stage": stage, "host": host,
+                "port": port, "method": method, "path": path, "reason": reason,
+                "start": int(start), "until": int(start + HOLD_SECONDS), "mode": "strict"})
+        while True:
+            await asyncio.sleep(approve.HOLD_POLL)
+            if MODE.get() != "strict":
+                result = "mode changed"
+            elif not refused():
+                result = "allowed"
+            elif gone():
+                result = "client gone"
+            elif not APPROVE.is_open():
+                result = "window closed"
+            elif time.monotonic() - t0 >= HOLD_SECONDS:
+                result = "timeout"
+            else:
+                continue
+            break
+    finally:
+        HOLDS.release(host)
+    waited = round((time.monotonic() - t0) * 1000)
+    if result == "allowed":
+        _write({"ts": _ts(), "type": "held-allowed", "id": hid, "host": host, "port": port,
+                "method": method, "path": path, "waited_ms": waited})
+    return {"held": True, "hold_id": hid, "hold_result": result}
+
+
+def _connect_hold(data: server_hooks.ServerConnectionHookData):
+    """The hold for an upstream connection, or None: strict, hostname on 443, not in the
+    policy (no IP literal, other port, raw TCP; nothing is resolved while held)."""
+    if data.server.address is None or data.server.id in _DENY_SERVER or not APPROVE.is_open():
+        return None
+    host, port = data.server.address
+    if not approve.connect_holdable(MODE.get(), host, port, POLICY.get().host_known(host)):
+        return None
+    h = pol.norm_host(host)
+    return _hold("connect", h, port, None, None, f"host {h} is not in the strict policy",
+                 lambda: not POLICY.get().host_known(h),
+                 lambda: data.client.timestamp_end is not None)
+
+
+def _request_hold(flow: http.HTTPFlow):
+    """The hold for one request, or None: strict, https on 443, Host = SNI = target, and
+    refused only by Policy.check (host or method/path not in the policy)."""
+    req = flow.request
+    if _is_probe(flow) or not APPROVE.is_open():
+        return None
+    host = _req_host(flow)
+    if host == MODE_HOST:
+        return None
+    verdict = POLICY.get().check(host, req.method, req.path)
+    if not approve.request_holdable(MODE.get(), req.scheme, req.port, host, req.method,
+                                    bool(_identity_mismatch(flow, require_target=False)), verdict):
+        return None
+    return _hold("request", host, req.port, req.method, req.path.split("?", 1)[0][:200], verdict[1],
+                 lambda: not POLICY.get().check(host, req.method, req.path)[0],
+                 lambda: flow.client_conn.timestamp_end is not None or flow.error is not None)
+
+
+class Hold:
+    """Runs before Audit (see `addons`): it may only delay a refusal, never decide one.
+    Audit's hooks then evaluate the connection / request from scratch."""
+
+    @_fail_closed
+    async def server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
+        hold = _connect_hold(data)
+        if hold is not None:
+            _HELD_SERVER[data.server.id] = await hold
+
+    @_fail_closed
+    def server_disconnected(self, data: server_hooks.ServerConnectionHookData) -> None:
+        _HELD_SERVER.pop(data.server.id, None)
+
+    @_fail_closed
+    async def request(self, flow: http.HTTPFlow) -> None:
+        hold = _request_hold(flow)
+        if hold is not None:
+            flow.metadata["hold"] = await hold
+
+
 class Audit:
     @_fail_closed
     async def server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
@@ -508,7 +616,7 @@ class Audit:
             if data.client.id in _PROBE_CLIENT and (host, port) == ("127.0.0.1", 1):
                 return  # healthcheck probe: refused as usual, just not logged
             _write({"ts": _ts(), "type": "blocked", "host": host, "port": port,
-                    "reason": reason, "mode": mode})
+                    "reason": reason, "mode": mode, **_HELD_SERVER.pop(data.server.id, {})})
 
     @_fail_closed
     def server_disconnected(self, data: server_hooks.ServerConnectionHookData) -> None:
@@ -634,6 +742,7 @@ class Audit:
                 rec["duration_ms"] = round((resp.timestamp_end - req.timestamp_start) * 1000)
         if flow.error:
             rec["error"] = str(flow.error)
+        rec.update(flow.metadata.get("hold") or {})
         _write(rec)
 
     @_fail_closed
@@ -751,4 +860,4 @@ class Audit:
                 "error": data.conn.error})
 
 
-addons = [Audit()]
+addons = [Hold(), Audit()]   # order matters: Hold only delays, Audit decides

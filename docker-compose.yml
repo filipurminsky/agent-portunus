@@ -78,6 +78,7 @@ services:
       NO_PROXY: localhost,127.0.0.1
       no_proxy: localhost,127.0.0.1
       SANDBOX_WORKSPACE: ${SANDBOX_WORKSPACE:-volume}
+      # Fixed at `up` time: for `sandbox exec` / docker exec; `sandbox shell` passes the current one.
       TERM: ${TERM:-xterm-256color}
       # Telemetry is denied by the policy anyway; these stop the attempts (log noise).
       DISABLE_ERROR_REPORTING: "1"   # Claude Code error reports

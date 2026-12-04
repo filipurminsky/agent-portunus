@@ -63,7 +63,8 @@ git clone git@github.com:org/repo.git ~/git/repo
 sandbox in ~/git/repo                 # -> /workspace/repo, current branch checked out
 ```
 
-Use `sandbox work ~/git/repo` to import or refresh the clone and open its tmux window in one command. Inside the clone, `sandbox work` finds it automatically.
+Use `sandbox work ~/git/repo` to import or refresh the clone and open its tmux window in one
+command. Inside the clone, `sandbox work` finds it automatically.
 
 To enter an already imported repository without refreshing it, run this from its host clone:
 
@@ -112,7 +113,8 @@ sandbox out --lazygit           # sandbox/fu/DATA-123 + local branch fu/DATA-123
 In lazygit, review the branch **without checking it out**: in the branches panel, `Enter` on
 `fu/DATA-123` lists its commits, `Enter` on a commit its files and diff; or select `main`,
 press `W` and pick the branch for the full diff. Read all of it, CI config too: pushing may run
-it. Quit lazygit, then use the host wrapper to scan and push the reviewed commits before opening the pull request.
+it. Quit lazygit, then use the host wrapper to scan and push the reviewed commits before
+opening the pull request:
 
 ```sh
 sandbox git-push fu/DATA-123       # shows the commits, asks, pushes to origin
@@ -167,12 +169,12 @@ left alone, and so is one that has diverged. Never moved or created either:
 
 `sandbox git-push [-y] [--allow-leaks] [CLONE] [BRANCH...]` pushes `sandbox/BRANCH` to the
 branch's remote (else `origin`) as `BRANCH`, after showing the commits, the diffstat and the
-files that can run code (as `out` does), and asking (`-y` skips the question). It scans every commit being
-pushed, and the commit messages, for secrets: a plain copy of one of the sandbox's own AI
-credentials (the hashes the proxy pinned) always stops the push; a gitleaks finding (if
-gitleaks is installed: `brew install gitleaks`) stops it unless you add `--allow-leaks`.
-An incomplete Git or pinned-credential scan stops the push. If installed, gitleaks must also finish and produce a valid report, including when using `--allow-leaks`.
-
+files that can run code (as `out` does), and asking (`-y` skips the question). It scans
+every commit being pushed, and the commit messages, for secrets: a plain copy of one of the
+sandbox's own AI credentials (the hashes the proxy pinned) always stops the push; a gitleaks
+finding (if gitleaks is installed: `brew install gitleaks`) stops it unless you add
+`--allow-leaks`. An incomplete Git or pinned-credential scan stops the push. If installed,
+gitleaks must also finish and produce a valid report, including when using `--allow-leaks`.
 gitleaks runs with its default rules, ignoring `gitleaks:allow` comments and any
 `.gitleaks.toml` or `.gitleaksignore` in the branch, since the agent wrote those too. Both
 catch careless leaks, not an agent that encodes or splits a secret.

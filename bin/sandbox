@@ -1079,6 +1079,25 @@ record_repo() {
   [[ "$(recorded_repo "$1" || true)" == "$2" ]] || hgit -C "$1" config sandbox.repo "$2" || true
 }
 
+# The host's $TERM if it is a plain terminfo name, else xterm-256color.
+sandbox_term() {
+  local re='^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'
+  if [[ "${TERM:-}" =~ $re ]]; then printf '%s\n' "$TERM"; else echo xterm-256color; fi
+}
+
+# install_terminfo NAME: host terminals the image has no terminfo entry for (e.g. Ghostty's
+# xterm-ghostty) get the host's entry compiled into the agent's ~/.terminfo (container
+# layer: kept across restarts, gone when the container is recreated, so this runs on every
+# shell). Only terminfo source goes in, only tic reads it; container output is discarded.
+# Best-effort and quiet: on any failure the shell falls back to xterm-256color.
+install_terminfo() {
+  local src
+  command -v infocmp >/dev/null 2>&1 || return 0
+  src=$(infocmp -x "$1" 2>/dev/null) && [[ -n "$src" ]] || return 0
+  printf '%s\n' "$src" | compose exec -T -u agent sandbox sh -c \
+    'infocmp "$1" >/dev/null 2>&1 || tic -x -' _ "$1" >/dev/null 2>&1 || true
+}
+
 # sandbox shell [--repo [CLONE]]: tmux session "main" in the sandbox. --repo: from inside a
 # host clone (or naming it), open a new window in the clone's repo under /workspace, the one
 # `in` / `out` recorded in the clone's git config (sandbox.repo; --as names included). Not
@@ -1116,8 +1135,11 @@ sandbox_shell() {
     return 1
   fi
   [[ -z "$r" ]] || echo "Opening /workspace/$r in tmux session main."
-  compose exec -e TERM="${TERM:-xterm-256color}" -u agent -w "/workspace${r:+/$r}" sandbox sh -c '
-    # Some host terminals (e.g. Ghostty) have no terminfo entry in the image.
+  local term; term=$(sandbox_term)
+  install_terminfo "$term"
+  # -e TERM: this terminal's, not the one compose fixed at `up` time. Fallback: the entry is
+  # still missing (install_terminfo is best-effort), and tmux won't start without one.
+  compose exec -e TERM="$term" -u agent -w "/workspace${r:+/$r}" sandbox sh -c '
     tput clear >/dev/null 2>&1 || export TERM=xterm-256color
     if [ -z "$1" ]; then exec tmux new -A -s main; fi
     if tmux has-session -t main 2>/dev/null; then tmux new-window -t main: -c "$PWD" -n "${1##*/}"; fi

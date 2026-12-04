@@ -814,6 +814,46 @@ class UploadLimitTests(unittest.TestCase):
             self.assertTrue(second.allow(None, 100, now=3611)[0])
             second._db.close()
 
+    def test_window_refusal_reports_total(self):
+        u = U.UploadLimit(per_flow=2 * 1048576, per_window=3 * 1048576)
+        self.assertTrue(u.allow(None, 2 * 1048576, now=0)[0])
+        ok, why = u.allow(None, 1572864, now=1)
+        self.assertFalse(ok)
+        self.assertIn("3.5 MiB sent in the last hour", why)
+        self.assertIn("limit 3.0 MiB, LOG_UPLOAD_HOUR_MB", why)
+
+    def test_file_budget_uses_wal(self):
+        with tempfile.TemporaryDirectory() as d:
+            u = U.UploadLimit(100, 100, state_path=os.path.join(d, "uploads.sqlite3"))
+            self.assertTrue(u.allow(None, 1, now=0)[0])
+            self.assertEqual(u._db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            self.assertEqual(u._db.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
+            u._db.close()
+
+    def test_locked_budget_refuses_upload(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "uploads.sqlite3")
+            u = U.UploadLimit(100, 100, state_path=path)
+            self.assertTrue(u.allow(None, 1, now=0)[0])          # set up, WAL on
+            other = sqlite3.connect(path, isolation_level=None)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                t0 = time.monotonic()
+                ok, reason = u.allow(None, 1, now=1)
+                self.assertFalse(ok)
+                self.assertIn("cannot record", reason)
+                self.assertLess(time.monotonic() - t0, 0.9)      # short busy timeout
+                fresh = U.UploadLimit(100, 100, state_path=path)  # a fresh process too
+                self.assertFalse(fresh.allow(None, 1, now=1)[0])
+                if fresh._db is not None:
+                    fresh._db.close()
+                other.execute("ROLLBACK")
+            finally:
+                other.close()
+            self.assertTrue(u.allow(None, 1, now=2)[0])          # lock gone: works again
+            u._db.close()
+
     def test_unusable_budget_refuses_upload(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "uploads.sqlite3")

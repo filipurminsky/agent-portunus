@@ -301,9 +301,20 @@ st_strict() {
     ".type == \"http\" and .method == \"GET\" and .url == \"$allowed_url\" and .status == 200 and .policy.mode == \"strict\" and .policy.verdict == \"allow\"" \
     raw.githubusercontent.com
 
+  local t0; t0=$(date +%s)
   st_refused "host not in policy: example.com" https://example.com/
   st_log "  ...refused at connect, not in policy" \
     '.type == "blocked" and .host == "example.com" and (.reason | test("not in the strict policy"))' example.com
+  # Hold-and-approve is off unless `sandbox approve` runs: then nothing is held.
+  if [[ -e policy/approve-window ]]; then
+    st_note "sandbox approve is running: skipped the not-held checks"
+  else
+    if (( $(date +%s) - t0 < 8 )); then st_ok "  ...at once (no approve window: not held)"
+    else st_bad "  ...at once (no approve window: not held)" "took $(( $(date +%s) - t0 )) s"; fi
+    if st_records | jq -e -s 'any(.[]; .type == "held")' >/dev/null 2>&1; then
+      st_bad "  ...no held record without an approve window" "found one"
+    else st_ok "  ...no held record without an approve window"; fi
+  fi
 
   read -r -a r <<< "$(st_curl -X POST https://api.github.com$p)"
   st_is "method not allowed: POST api.github.com (403, never sent upstream)" "${r[0]}" 403

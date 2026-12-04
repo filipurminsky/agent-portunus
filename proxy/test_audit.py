@@ -1,4 +1,5 @@
-"""Integration tests for audit.py's credential-pinning glue, driving the real hooks.
+"""Integration tests for audit.py's credential-pinning and hold-and-approve glue, driving the
+real hooks.
 
 Needs mitmproxy, so it runs in the proxy container (`sandbox selftest` runs it):
   docker compose exec -T proxy python3 -I -B /addon/test_audit.py
@@ -28,6 +29,7 @@ from mitmproxy import http  # noqa: E402
 from mitmproxy.proxy import server_hooks  # noqa: E402
 from mitmproxy.test import tflow  # noqa: E402
 
+import approve as approve_mod  # noqa: E402
 import audit  # noqa: E402
 import uploads  # noqa: E402
 
@@ -350,6 +352,219 @@ class PinFlowTests(unittest.TestCase):
         self.assertFalse(os.path.exists(LOG + ".3"), "only AUDIT_KEEP rotated files are kept")
         self.assertLess(max(sizes), 12 * 1024)
         self.assertEqual(os.stat(LOG + ".1").st_mode & 0o777, 0o600)
+
+
+H = audit.Hold()
+
+
+def approve_window(open_: bool) -> None:
+    p = os.path.join(POL, "approve-window")
+    if open_:
+        with open(p, "w") as f:
+            f.write(f"{int(time.time()) + 30}\n")
+    elif os.path.exists(p):
+        os.unlink(p)
+
+
+def local_policy(text: str | None) -> None:
+    p = os.path.join(POL, "local.policy")
+    if text is None:
+        if os.path.exists(p):
+            os.unlink(p)
+        return
+    with open(p + ".tmp", "w") as f:
+        f.write(text)
+    os.replace(p + ".tmp", p)
+
+
+def records(kind: str) -> list[dict]:
+    with open(LOG) as fh:
+        return [r for r in map(json.loads, fh) if r.get("type") == kind]
+
+
+def held_send(method, url, headers=None, body=b"", during=None, at=0.3):
+    """Hold hook, then (like mitmproxy, in addon order) Audit's request hook, and the
+    response hook that logs a refusal. during() runs `at` seconds into the hold."""
+    f = tflow.tflow()
+    f.request = http.Request.make(method, url, body, headers or {})
+    f.client_conn.sni = f.request.host
+    f.client_conn.timestamp_end = None
+    audit._TARGET[f.server_conn.id] = f.request.host
+    f.response = None
+
+    async def run():
+        t = asyncio.ensure_future(H.request(f))
+        if during:
+            await asyncio.sleep(at)
+            during()
+        await t
+    t0 = time.monotonic()
+    asyncio.run(run())
+    took = time.monotonic() - t0
+    A.request(f)
+    if f.response is not None:
+        A.response(f)
+        return False, f, took
+    return True, f, took
+
+
+class HoldTests(unittest.TestCase):
+    """Hold-and-approve through the real hooks (Hold, then Audit)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old = (audit.HOLD_SECONDS, approve_mod.HOLD_POLL, audit._resolve, audit.HOLDS)
+        audit.HOLD_SECONDS, approve_mod.HOLD_POLL = 2, 0.05
+
+        async def fake_resolve(host, port):
+            return ["93.184.215.14"]
+        audit._resolve = fake_resolve
+
+    @classmethod
+    def tearDownClass(cls):
+        audit.HOLD_SECONDS, approve_mod.HOLD_POLL, audit._resolve, audit.HOLDS = cls.old
+
+    def setUp(self):
+        set_mode("strict")
+        approve_window(True)
+        local_policy(None)
+        audit.HOLDS = approve_mod.HoldSlots()
+
+    def tearDown(self):
+        approve_window(False)
+        local_policy(None)
+
+    def test_held_then_allowed_when_rule_appears(self):
+        ok, f, took = held_send("GET", "https://docs.held.example/guide/x?token=secret",
+                                during=lambda: local_policy("docs.held.example GET\n"))
+        self.assertTrue(ok)
+        self.assertLess(took, 1.5)
+        self.assertEqual(f.metadata["hold"]["hold_result"], "allowed")
+        self.assertEqual(f.metadata["policy"]["verdict"], "allow")
+        held = [r for r in records("held") if r["host"] == "docs.held.example"]
+        self.assertEqual(len(held), 1)
+        self.assertEqual((held[0]["method"], held[0]["path"], held[0]["stage"]), ("GET", "/guide/x", "request"))
+        self.assertNotIn("secret", json.dumps(held[0]))
+        self.assertTrue(any(r["id"] == held[0]["id"] for r in records("held-allowed")))
+
+    def test_held_then_refused_on_timeout(self):
+        ok, f, took = held_send("POST", "https://github.com/o/r/git-receive-pack")
+        self.assertFalse(ok)
+        self.assertGreaterEqual(took, 1.9)
+        self.assertEqual(f.response.status_code, 403)
+        self.assertEqual(f.metadata["hold"], {"held": True, "hold_id": f.metadata["hold"]["hold_id"],
+                                              "hold_result": "timeout"})
+        last = [r for r in records("http") if r.get("url", "").endswith("/git-receive-pack")][-1]
+        self.assertTrue(last["held"])
+        self.assertEqual(last["policy"]["verdict"], "deny")
+
+    def test_window_closing_ends_hold(self):
+        ok, f, took = held_send("GET", "https://closing.example/", during=lambda: approve_window(False))
+        self.assertFalse(ok)
+        self.assertLess(took, 1.5)
+        self.assertEqual(f.metadata["hold"]["hold_result"], "window closed")
+
+    def test_not_held_when_window_closed_or_log_mode(self):
+        approve_window(False)
+        ok, f, took = held_send("GET", "https://unheld.example/")
+        self.assertFalse(ok)
+        self.assertLess(took, 0.2)
+        self.assertNotIn("hold", f.metadata)
+        with open(os.path.join(POL, "approve-window"), "w") as fh:
+            fh.write(f"{int(time.time()) + 3600}\n")     # too far ahead: closed
+        ok, f, took = held_send("GET", "https://unheld.example/")
+        self.assertNotIn("hold", f.metadata)
+        approve_window(True)
+        set_mode("log")
+        ok, f, took = held_send("GET", "https://unheld.example/")
+        self.assertTrue(ok)
+        self.assertNotIn("hold", f.metadata)
+        set_mode("strict")
+
+    def test_never_held(self):
+        for url, headers in (("https://1.1.1.1/", {}), ("http://plain.example/", {}),
+                             ("https://example.org:8443/", {}), ("http://sandbox-mode.invalid/", {}),
+                             ("https://api.anthropic.com/v1/messages", {"authorization": "Bearer " + tok("hold")}),
+                             ("https://github.com/a/../b", {})):
+            ok, f, took = held_send("POST" if "anthropic" in url else "GET", url, headers)
+            self.assertLess(took, 0.2, url)
+            self.assertNotIn("hold", f.metadata, url)
+        # domain fronting: Host differs from SNI / target
+        f = tflow.tflow()
+        f.request = http.Request.make("GET", "https://fronted.example/", b"", {})
+        f.client_conn.sni = "github.com"
+        f.client_conn.timestamp_end = None
+        audit._TARGET[f.server_conn.id] = "github.com"
+        asyncio.run(H.request(f))
+        self.assertNotIn("hold", f.metadata)
+
+    def test_hold_never_skips_checks(self):
+        # Rule appears while held, but the credential isn't pinned: still refused afterwards.
+        ok, f, _ = held_send("POST", "https://api.anthropic.com/v1/files",
+                             {"authorization": "Bearer " + tok("hold-unpinned")},
+                             during=lambda: local_policy("api.anthropic.com POST /v1/files\n"))
+        self.assertFalse(ok)
+        self.assertEqual(f.metadata["hold"]["hold_result"], "allowed")
+        self.assertIn(b"credential not pinned", f.response.content)
+
+    def connect(self, host, port=443, during=None, at=0.3):
+        data = server_hooks.ServerConnectionHookData(server=tflow.tserver_conn(), client=tflow.tclient_conn())
+        data.server.address = (host, port)
+        data.client.timestamp_end = None
+
+        async def run():
+            t = asyncio.ensure_future(H.server_connect(data))
+            if during:
+                await asyncio.sleep(at)
+                during()
+            await t
+            await A.server_connect(data)
+        t0 = time.monotonic()
+        asyncio.run(run())
+        return data.server.error, time.monotonic() - t0
+
+    def test_connect_held_then_allowed(self):
+        err, took = self.connect("new.held.example", during=lambda: local_policy("new.held.example GET,HEAD\n"))
+        self.assertIsNone(err)
+        self.assertLess(took, 1.5)
+        self.assertTrue(any(r["host"] == "new.held.example" and r["stage"] == "connect" and r["method"] is None
+                            for r in records("held")))
+
+    def test_connect_timeout_and_never_held(self):
+        err, took = self.connect("slow.held.example")
+        self.assertIn("not in the strict policy", err)
+        self.assertGreaterEqual(took, 1.9)
+        last = [r for r in records("blocked") if r["host"] == "slow.held.example"][-1]
+        self.assertEqual((last["held"], last["hold_result"]), (True, "timeout"))
+        for host, port in (("1.1.1.1", 443), ("slow.held.example", 80), ("::1", 443)):
+            err, took = self.connect(host, port)
+            self.assertIsNotNone(err)
+            self.assertLess(took, 0.2, host)
+        approve_window(False)
+        err, took = self.connect("slow.held.example")
+        self.assertLess(took, 0.2)
+
+    def test_cap(self):
+        audit.HOLDS = approve_mod.HoldSlots(total=2, per_host=1)
+
+        async def run():
+            fs = []
+            for host in ("cap.example", "cap.example", "cap2.example", "cap3.example"):
+                f = tflow.tflow()
+                f.request = http.Request.make("GET", f"https://{host}/", b"", {})
+                f.client_conn.sni = host
+                f.client_conn.timestamp_end = None
+                audit._TARGET[f.server_conn.id] = host
+                fs.append(f)
+            await asyncio.gather(*(H.request(f) for f in fs))
+            return fs
+        fs = asyncio.run(run())
+        notes = [f.metadata["hold"] for f in fs]
+        self.assertTrue(notes[0]["held"])
+        self.assertEqual(notes[1], {"held": False, "hold": "not held: 1 requests to cap.example are held already"})
+        self.assertTrue(notes[2]["held"])
+        self.assertIn("2 requests are held already", notes[3]["hold"])
+        self.assertEqual(len(audit.HOLDS), 0, "slots released")
 
 
 if __name__ == "__main__":

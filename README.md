@@ -163,6 +163,12 @@ sandbox out-pipeline         # out, then git-push in one go (still shows the com
 The full loop (review feedback, after the merge, shell completion) is in
 [docs/workflows.md](docs/workflows.md#commit-push-open-a-pull-request).
 
+When strict mode refuses a host the task needs, run `sandbox denied --pick` on the host:
+it numbers the refusals a rule would fix, each with the narrowest rule, and adds the ones
+you pick (30 minutes by default). Or keep `sandbox approve` running in a spare terminal
+while the agent works: such requests then wait (30 s) until you answer y / p / e / n there.
+See [Approving a refused destination](docs/security.md#approving-a-refused-destination).
+
 Run `sandbox logs` on the host to see recent requests. Use `sandbox down` when
 finished. Your workspace and logins persist across restarts and `sandbox down`.
 Existing users: the old `~/sandbox` is not migrated or deleted automatically. See

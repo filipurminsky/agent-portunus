@@ -43,10 +43,10 @@ explicitly asked for it.
    destinations; client->server bytes: HTTP body + URL + headers, WebSocket messages, raw
    TCP). Refused traffic doesn't count, except the DNS lookup: in log mode `server_connect`
    charges the name of a host strict mode doesn't know before resolving it (the query leaves
-   even if the connection is then refused); strict mode never resolves such names. The rolling total lives in the proxy-only state directory and survives restarts.
-   A failed reservation refuses the traffic. Strict-allowed
-   traffic never counts. An invalid
-   setting means the default, never "no limit". `http://sandbox-mode.invalid/` is answered by
+   even if the connection is then refused); strict mode never resolves such names. The
+   rolling total lives in the proxy-only state directory and survives restarts. A failed
+   reservation refuses the traffic. Strict-allowed traffic never counts. An invalid setting
+   means the default, never "no limit". `http://sandbox-mode.invalid/` is answered by
    the proxy itself, before any policy check or upstream connection: `GET /` the mode, and
    `POST /strict` ends log mode. **The sandbox can only tighten the mode**: nothing there may
    start or extend log mode. The proxy keeps `/policy` read-only and writes the "ended"
@@ -93,8 +93,8 @@ explicitly asked for it.
    clone; `in`: those prerequisites are left out). `export` stays self-contained.
    `git-push` refuses agent branch names that are case twins of a remote branch or tags,
    and commits that contain a pinned credential (`pins.find_pinned`, no override) or a
-   gitleaks finding (`--allow-leaks`). An incomplete scan, including a failed installed scanner,
-   stops the push. gitleaks runs from an empty directory with
+   gitleaks finding (`--allow-leaks`). An incomplete scan, including a failed installed
+   scanner, stops the push. gitleaks runs from an empty directory with
    `--ignore-gitleaks-allow`: the scanned content must not be able to configure its scanner.
    `out` refuses, and `up` warns, if host git imports a bundle that fsck must refuse
    (`git_fsck_ok`, cached per git binary and version).

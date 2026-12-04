@@ -158,15 +158,14 @@ sandbox policy-report                 # after log mode: what strict mode would h
 sandbox mode strict                   # back to the allowlist (the default)
 ```
 
-When the evidence shows a missing rule, suggest a temporary exception: `sandbox allow --for 30m HOST`
-(read-only) for a host the task really needs, or with methods and paths when only some are
-refused. For a one-off need (downloading a toolchain or a dependency once) suggest
-`sandbox allow --for 30m ...`: the user stays in strict mode and nothing needs cleaning up.
-Suggest writes (`POST`, `*`) only for a specific path, and say why. Log mode lets you send
-anything anywhere: suggest it only briefly (with a duration, e.g. `sandbox mode log 15m`;
-it goes back to strict by itself), to find out which hosts something needs, then
-`sandbox policy-report` and `sandbox mode strict` (or end it yourself, see above). Changes
-apply live, no restart.
+When the evidence shows a missing rule, suggest a temporary exception:
+`sandbox allow --for 30m HOST` (read-only) for a host the task really needs, or with methods
+and paths when only some are refused. The user stays in strict mode and nothing needs cleaning
+up, which also suits a one-off need (downloading a toolchain or a dependency once). Suggest
+writes (`POST`, `*`) only for a specific path, and say why. Log mode lets you send anything
+anywhere: suggest it only briefly (with a duration, e.g. `sandbox mode log 15m`; it goes back
+to strict by itself), to find out which hosts something needs, then `sandbox policy-report`
+and `sandbox mode strict` (or end it yourself, see above). Changes apply live, no restart.
 
 ### Other commands
 

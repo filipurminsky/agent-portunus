@@ -97,10 +97,10 @@ dropped, raw TCP tunnels stop carrying data.
   dry run. Before switching, run `sandbox policy-report` to see what strict mode would break.
   What strict mode would refuse is still size-limited, so log mode can't carry a bulk upload:
   at most 1 MiB per request or connection (body, URL and headers; WebSocket and raw TCP data
-  per connection), and 16 MiB in total per rolling hour, across all hosts. The proxy reserves bytes in
-  `state/uploads.sqlite3` before forwarding, so restarting it preserves the budget. A storage
-  error refuses traffic that needs a reservation. Over either, the
-  proxy answers 403 or cuts the connection, with the reason in the log.
+  per connection), and 16 MiB in total per rolling hour, across all hosts. Over either, the
+  proxy answers 403 or cuts the connection, with the reason in the log. The proxy reserves
+  bytes in `state/uploads.sqlite3` before forwarding, so restarting it preserves the budget;
+  a storage error refuses traffic that needs a reservation.
   A host name strict mode doesn't know counts too, before the proxy looks it up: the lookup
   itself carries the name to that domain's DNS servers, even if the connection is then refused.
   `SANDBOX_LOG_UPLOAD_MAX_KB` / `SANDBOX_LOG_UPLOAD_HOUR_MB` change them (then `sandbox up
@@ -192,9 +192,10 @@ receive data. Destinations refused for being private (VPN/intranet) aren't liste
 
 `denied` sorts each refusal by its cause and ends with next steps: for a host or path that
 isn't in the policy, the `sandbox policy-test` command for the last request and the narrowest
-`sandbox allow --for 30m` rule (writes are flagged); for a credential that isn't pinned, `sandbox login`;
-for the model API guard and the fixed network rules (ports, IP literals, raw TCP, domain
-fronting), a note that no `allow` changes them; and refused telemetry, which needs nothing.
+`sandbox allow --for 30m` rule (writes are flagged); for a credential that isn't pinned,
+`sandbox login`; for the model API guard and the fixed network rules (ports, IP literals, raw
+TCP, domain fronting), a note that no `allow` changes them; and refused telemetry, which needs
+nothing.
 The agents are told the same: explain what failed and why the task needs it, and suggest a
 rule only when the refusal points to a missing one.
 

@@ -111,10 +111,23 @@ The agent can ask the proxy for the mode (`curl http://sandbox-mode.invalid/`: `
 `log, ends in N min`); its instructions tell it to end every reply with a warning while log
 mode is on. That tells it nothing it couldn't find out by trying a host.
 
+It can also read the policy before trying a host, so it doesn't probe or ask you for rules
+that exist (both read-only, answered by the proxy without any lookup or upstream connection,
+and not logged as egress):
+- `curl http://sandbox-mode.invalid/policy`: the rules in force now, strict.policy and
+  local.policy merged, one per line in the file syntax, grouped by file and group. Groups that
+  are off and expired temporary rules are left out; temporary ones show the time left. No
+  comment from the files is copied, so notes there stay yours (hosts and group names in
+  `local.policy` are visible to the agent: don't name anything there you want kept from it).
+- `curl -sG -d method=POST --data-urlencode url=https://host/path http://sandbox-mode.invalid/check`:
+  one line, `allow <rule>` or `deny <reason>`, the strict verdict whatever the mode (like
+  `sandbox policy-test`). Private addresses, pinned credentials and the model API guard are
+  checked only on the real request.
+
 The agent can also **end** log mode early (`curl -X POST http://sandbox-mode.invalid/strict`),
 and is told to once the work that needed it is done. It can never start log mode:
 - The proxy answers that address itself, and the only change it accepts there is "strict":
-  any other method or path gets a 403, logged as `blocked` (it shows in `sandbox denied`).
+  any other method or path (except the reads above) gets a 403, logged as `blocked` (it shows in `sandbox denied`).
 - The proxy can't write the mode at all: `policy/` is mounted read-only in it and isn't in
   the sandbox. "Ended" goes to `state/mode-ended` instead (the proxy-only state directory),
   as a copy of `policy/mode-until`. While the copy matches, log mode counts as over. It can

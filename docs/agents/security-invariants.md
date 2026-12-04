@@ -47,9 +47,13 @@ explicitly asked for it.
    rolling total lives in the proxy-only state directory and survives restarts. A failed
    reservation refuses the traffic. Strict-allowed traffic never counts. An invalid setting
    means the default, never "no limit". `http://sandbox-mode.invalid/` is answered by
-   the proxy itself, before any policy check or upstream connection: `GET /` the mode, and
-   `POST /strict` ends log mode. **The sandbox can only tighten the mode**: nothing there may
-   start or extend log mode. The proxy keeps `/policy` read-only and writes the "ended"
+   the proxy itself, before any policy check or upstream connection: `GET /` the mode,
+   `POST /strict` ends log mode, and two reads (GET/HEAD, not logged as egress, no DNS or
+   upstream connection): `/policy` renders the rules in force (`Policy.render`: active rules
+   of groups that are on, never comments from the files) and `/check?method=&url=` gives the
+   strict verdict for one request (`Policy.check_url`, input validated, bounded replies).
+   Everything else there is a 403. **The sandbox can only tighten the mode**: nothing there may
+   start or extend log mode. The proxy mounts the policy directory read-only and writes the "ended"
    marker only to `/state/mode-ended` (a copy of mode-until; `policy._ended` may only turn
    log into strict). If the write fails it holds in memory until mode-until is rewritten.
    **Strict mode:** https on port 443 only, no IP literals, raw TCP killed, deny by default.

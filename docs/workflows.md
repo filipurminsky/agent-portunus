@@ -63,7 +63,8 @@ git clone git@github.com:org/repo.git ~/git/repo
 sandbox in ~/git/repo                 # -> /workspace/repo, current branch checked out
 ```
 
-Use `sandbox work ~/git/repo` to import or refresh the clone and open its tmux window in one command. Inside the clone, `sandbox work` finds it automatically.
+Use `sandbox work ~/git/repo` to import or refresh the clone and open its tmux window in one
+command. Inside the clone, `sandbox work` finds it automatically.
 
 To enter an already imported repository without refreshing it, run this from its host clone:
 
@@ -112,7 +113,8 @@ sandbox out --lazygit           # sandbox/fu/DATA-123 + local branch fu/DATA-123
 In lazygit, review the branch **without checking it out**: in the branches panel, `Enter` on
 `fu/DATA-123` lists its commits, `Enter` on a commit its files and diff; or select `main`,
 press `W` and pick the branch for the full diff. Read all of it, CI config too: pushing may run
-it. Quit lazygit, then use the host wrapper to scan and push the reviewed commits before opening the pull request.
+it. Quit lazygit, then use the host wrapper to scan and push the reviewed commits before
+opening the pull request:
 
 ```sh
 sandbox git-push fu/DATA-123       # shows the commits, asks, pushes to origin
@@ -167,12 +169,12 @@ left alone, and so is one that has diverged. Never moved or created either:
 
 `sandbox git-push [-y] [--allow-leaks] [CLONE] [BRANCH...]` pushes `sandbox/BRANCH` to the
 branch's remote (else `origin`) as `BRANCH`, after showing the commits, the diffstat and the
-files that can run code (as `out` does), and asking (`-y` skips the question). It scans every commit being
-pushed, and the commit messages, for secrets: a plain copy of one of the sandbox's own AI
-credentials (the hashes the proxy pinned) always stops the push; a gitleaks finding (if
-gitleaks is installed: `brew install gitleaks`) stops it unless you add `--allow-leaks`.
-An incomplete Git or pinned-credential scan stops the push. If installed, gitleaks must also finish and produce a valid report, including when using `--allow-leaks`.
-
+files that can run code (as `out` does), and asking (`-y` skips the question). It scans
+every commit being pushed, and the commit messages, for secrets: a plain copy of one of the
+sandbox's own AI credentials (the hashes the proxy pinned) always stops the push; a gitleaks
+finding (if gitleaks is installed: `brew install gitleaks`) stops it unless you add
+`--allow-leaks`. An incomplete Git or pinned-credential scan stops the push. If installed,
+gitleaks must also finish and produce a valid report, including when using `--allow-leaks`.
 gitleaks runs with its default rules, ignoring `gitleaks:allow` comments and any
 `.gitleaks.toml` or `.gitleaksignore` in the branch, since the agent wrote those too. Both
 catch careless leaks, not an agent that encodes or splits a secret.
@@ -209,6 +211,32 @@ git: it reads directory names and ref files. Add to `~/.zshrc` (before `compinit
 ```sh
 fpath=(~/git/agent-sandbox/completions $fpath)   # your checkout
 ```
+
+## When the agent needs a host strict mode refuses
+
+Strict mode refuses hosts and endpoints that aren't in the policy. Three ways forward, from
+the narrowest:
+
+```sh
+# host, after the refusal
+sandbox denied --pick        # numbered refusals a rule would fix + the narrowest rule each;
+                             # type e.g. "1 3", then Enter (30 min) or p (permanent)
+
+# host, before or while the agent works (a spare terminal or tmux pane)
+sandbox approve              # refused requests wait up to 30 s for your answer:
+                             # y = allow 30 min, p = permanently, e = edit the rule, n = skip
+```
+
+With `sandbox approve` running, the agent's request is held instead of refused, you get a
+bell (and a notification on macOS), and when you answer `y` the same request goes through,
+so the agent never sees a failure. Only refusals a rule can fix are held (an unknown host on
+443, or a method/path not in the policy); ports, IP literals, private addresses, pinning and
+the model API guard are refused at once, as always. Stop it with Ctrl-C: nothing is held after
+that. The rules land in `policy/local.policy` like `sandbox allow` ones; temporary ones end
+by themselves. Details: [Approving a refused destination](security.md#approving-a-refused-destination).
+
+The last resort is log mode for everything (`sandbox mode log 15m`, then `sandbox
+policy-report`); prefer a rule.
 
 ## Databases and services
 

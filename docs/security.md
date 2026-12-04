@@ -97,10 +97,10 @@ dropped, raw TCP tunnels stop carrying data.
   dry run. Before switching, run `sandbox policy-report` to see what strict mode would break.
   What strict mode would refuse is still size-limited, so log mode can't carry a bulk upload:
   at most 1 MiB per request or connection (body, URL and headers; WebSocket and raw TCP data
-  per connection), and 16 MiB in total per rolling hour, across all hosts. The proxy reserves bytes in
-  `state/uploads.sqlite3` before forwarding, so restarting it preserves the budget. A storage
-  error refuses traffic that needs a reservation. Over either, the
-  proxy answers 403 or cuts the connection, with the reason in the log.
+  per connection), and 16 MiB in total per rolling hour, across all hosts. Over either, the
+  proxy answers 403 or cuts the connection, with the reason in the log. The proxy reserves
+  bytes in `state/uploads.sqlite3` before forwarding, so restarting it preserves the budget;
+  a storage error refuses traffic that needs a reservation.
   A host name strict mode doesn't know counts too, before the proxy looks it up: the lookup
   itself carries the name to that domain's DNS servers, even if the connection is then refused.
   `SANDBOX_LOG_UPLOAD_MAX_KB` / `SANDBOX_LOG_UPLOAD_HOUR_MB` change them (then `sandbox up
@@ -111,10 +111,23 @@ The agent can ask the proxy for the mode (`curl http://sandbox-mode.invalid/`: `
 `log, ends in N min`); its instructions tell it to end every reply with a warning while log
 mode is on. That tells it nothing it couldn't find out by trying a host.
 
+It can also read the policy before trying a host, so it doesn't probe or ask you for rules
+that exist (both read-only, answered by the proxy without any lookup or upstream connection,
+and not logged as egress):
+- `curl http://sandbox-mode.invalid/policy`: the rules in force now, strict.policy and
+  local.policy merged, one per line in the file syntax, grouped by file and group. Groups that
+  are off and expired temporary rules are left out; temporary ones show the time left. No
+  comment from the files is copied, so notes there stay yours (hosts and group names in
+  `local.policy` are visible to the agent: don't name anything there you want kept from it).
+- `curl -sG -d method=POST --data-urlencode url=https://host/path http://sandbox-mode.invalid/check`:
+  one line, `allow <rule>` or `deny <reason>`, the strict verdict whatever the mode (like
+  `sandbox policy-test`). Private addresses, pinned credentials and the model API guard are
+  checked only on the real request.
+
 The agent can also **end** log mode early (`curl -X POST http://sandbox-mode.invalid/strict`),
 and is told to once the work that needed it is done. It can never start log mode:
 - The proxy answers that address itself, and the only change it accepts there is "strict":
-  any other method or path gets a 403, logged as `blocked` (it shows in `sandbox denied`).
+  any other method or path (except the reads above) gets a 403, logged as `blocked` (it shows in `sandbox denied`).
 - The proxy can't write the mode at all: `policy/` is mounted read-only in it and isn't in
   the sandbox. "Ended" goes to `state/mode-ended` instead (the proxy-only state directory),
   as a copy of `policy/mode-until`. While the copy matches, log mode counts as over. It can
@@ -192,11 +205,68 @@ receive data. Destinations refused for being private (VPN/intranet) aren't liste
 
 `denied` sorts each refusal by its cause and ends with next steps: for a host or path that
 isn't in the policy, the `sandbox policy-test` command for the last request and the narrowest
-`sandbox allow --for 30m` rule (writes are flagged); for a credential that isn't pinned, `sandbox login`;
-for the model API guard and the fixed network rules (ports, IP literals, raw TCP, domain
-fronting), a note that no `allow` changes them; and refused telemetry, which needs nothing.
+`sandbox allow --for 30m` rule (writes are flagged); for a credential that isn't pinned,
+`sandbox login`; for the model API guard and the fixed network rules (ports, IP literals, raw
+TCP, domain fronting), a note that no `allow` changes them; and refused telemetry, which needs
+nothing.
 The agents are told the same: explain what failed and why the task needs it, and suggest a
 rule only when the refusal points to a missing one.
+
+### Approving a refused destination
+
+Two ways to add the missing rule without reading the log yourself:
+
+```sh
+sandbox denied --pick [N]   # numbered refusals with the narrowest rule; pick, then 30m or permanent
+sandbox approve             # while it runs: hold such requests until you answer (strict mode)
+```
+
+`denied --pick` lists the distinct refusals in the last N log lines (default 5000) that a
+rule would fix, newest first, each with the narrowest rule `proxy/approve.py` proposes: an
+unknown host gets `HOST GET,HEAD`; a method or path refused on a known host gets that method
+and the path, or its first one or two segments plus `/**` when it is longer (`POST
+/o/r/git-receive-pack` -> `github.com POST /o/r/**`). It never proposes `*` methods; edit
+the rule yourself (`sandbox allow`) if you want more. Refusals no rule changes (IP literals,
+other ports, private addresses and DNS failures, credential not pinned, model API guard,
+domain fronting, upload limits) are listed apart, unnumbered. You type the numbers and a
+duration (Enter: 30 min, `p`: permanent), and each rule goes through `sandbox allow`
+(validated by the proxy's parser, written atomically to `policy/local.policy`). Hostnames and
+paths come from the agent's requests: they are printed with control characters removed.
+
+`sandbox approve` is a watcher you run in a spare terminal. While it runs, it keeps
+`policy/approve-window` open (an epoch second, rewritten every 10 s to now + 30 s, removed
+when it exits; the proxy treats a missing, malformed, past, or more than 120 s ahead value as
+closed and reads it on every check). While the window is open and the mode is strict, the
+proxy **holds** a request that only a missing rule refuses, instead of refusing it:
+
+- What may be held: an upstream connection to a *hostname* on port 443 that isn't in the
+  policy, and an https request on 443 that `Policy.check` refuses (host or method/path not
+  listed). Never held: IP literals, other ports, plain http, raw TCP, private addresses and
+  DNS failures (the name isn't even resolved while held), credentials that aren't pinned, the
+  model API guard, a Host that doesn't match the SNI or connection target, suspicious paths,
+  methods no rule can name, the healthcheck, `sandbox-mode.invalid`, and anything in log mode.
+- The proxy logs a `held` record (host, port, method, path without the query, reason, a
+  random id), then re-reads the policy every 0.5 s for up to `SANDBOX_APPROVE_HOLD_SECONDS`
+  (default 30, 1-120; `sandbox up proxy` after changing it). If a rule now allows it, it logs
+  `held-allowed` and the request continues; when the time is up, the window closes or the
+  client goes away, it is refused exactly as before (the `blocked` / `http` record carries
+  `"held": true` and the outcome).
+- A hold only delays: afterwards the proxy evaluates the connection or request again from
+  scratch (address check, identity, pinning, model API guard), so approving a rule never
+  skips a check. At most 8 requests are held at once, 3 per host; beyond that they are
+  refused right away (`"hold": "not held: ..."` in the record).
+- The watcher tails the audit log for `held` records and shows each with the proposed rule:
+  `y` allows it for 30 minutes, `p` permanently, `e` lets you type another rule (checked
+  before it is written), `n` or Enter skips it. It rings the terminal bell, and on macOS also
+  posts a notification (the request's text is passed to `osascript` only as an argument,
+  never as script). Requests held while you answer wait their turn; one that is no longer
+  held is still shown, since the rule helps the agent's retry.
+
+The sandbox can't open the window or answer: `policy/` is not mounted in it at all, and the
+proxy mounts it read-only, so only the host writes `approve-window` and `local.policy`. The
+agent only sees a request that takes longer (up to the hold time) before it succeeds or gets
+the usual refusal. Without `sandbox approve` running, nothing is held and refusals are
+immediate, as before.
 
 Claude's WebSearch runs on Anthropic's servers and works in strict mode; only opening the
 results goes through this list. Codex's web search does not work in strict mode: Codex 0.173
@@ -229,10 +299,68 @@ sandbox pins clear       # forget all pins (restarts the proxy); then log in aga
   themselves. A code exchange, a refresh with someone else's token, or a refresh request with
   any extra credential field returns tokens that are refused.
 - **Stored:** only SHA-256 hashes, in `state/pins.json` (0600, mounted into the proxy only).
-  Tokens are never written to disk or the log; log records show the first 12 hex digits of
-  the hash. Pins unused for 60 days expire.
+  Log records show the first 12 hex digits of the hash. Pins unused for 60 days expire.
+  Tokens never go to the log; with the credential vault on (below), the real tokens are kept
+  in `state/vault.json`, also proxy-only.
 
 For a 403 "credential not pinned", see [first login and recovery](setup.md#first-login-and-recovery).
+
+## Credential vault and secrets
+
+Pinning stops the agent from using *someone else's* account. The vault stops it from holding
+*yours*: a token the agent can read is a token a prompt injection can try to carry out (log
+mode, a model reply, a commit). With the vault on, the sandbox only ever holds placeholders;
+the proxy adds the real credential on the way out.
+
+```sh
+SANDBOX_CREDENTIAL_VAULT=1 sandbox up proxy   # set it on every `sandbox up` (e.g. in your shell profile)
+sandbox pins                                  # pins, then vault entries (hash, family, host, last use)
+
+printf '%s' "$TOKEN" | sandbox secret set GH api.github.com   # or type it: read without echo
+sandbox secret list                           # names, placeholders and hosts, never values
+sandbox secret rm GH
+```
+
+**Vault (Claude Code and Codex logins), off by default for now.** When a token endpoint
+(Claude's or Codex's OAuth token URL, the Console API-key endpoint) answers, the proxy pins the
+tokens as before, stores them in `state/vault.json` (0600, proxy-only) and rewrites the JSON
+so the client gets placeholders, every other field unchanged. A placeholder looks like the
+token it stands for, so clients keep working: a JWT keeps its header and claims (expiry,
+account id) and gets a random signature; an opaque token keeps its prefix (`sk-ant-oat01-`,
+`sk-proj-`, ...) followed by `ptn` and at least 43 random characters. When a request carries a
+placeholder in `Authorization`, a cookie or an API-key header, or as the `refresh_token` /
+`subject_token` of a token refresh, the proxy swaps in the real value, but only:
+
+- toward the provider that issued it (Anthropic: `anthropic.com`, `claude.ai`, `claude.com`;
+  OpenAI: `openai.com`, `chatgpt.com`), anywhere else it stays a worthless placeholder;
+- on https port 443 with Host, TLS SNI and connection target all agreeing (no fronting);
+- when the strict policy allows the request: a request it refuses, including what log mode
+  forwards as `would-deny`, goes out with the placeholder;
+- never in request bodies other than that refresh field, nor in URLs or WebSocket messages
+  (a provider could echo them back to the agent).
+
+The swapped-in token still has to be pinned, so the login rules above are unchanged. A token
+response the proxy can't parse and rewrite is refused with a 502, and token responses are never
+streamed, so a real token can't slip through. Existing logins migrate on their next refresh:
+the client sends its real refresh token (pinned), and gets placeholders back. Placeholders
+unused for 60 days expire (log in again). Turning the vault off stops new placeholders; the ones
+already issued keep working. `sandbox pins clear` empties the vault too. Any value other than
+`0`/`1` (or `on`/`off`, `true`/`false`) means off, with a `vault` warning record in the log.
+
+**Secrets (any other host).** `sandbox secret set NAME HOST...` stores a credential in
+`secrets/NAME` on your computer (0700 dir, 0600 file), mounted read-only into the proxy only.
+The agent writes `portunus-secret-NAME` where the credential goes: a whole header value, after
+`Bearer ` (or another scheme), as user or password of Basic auth, or in an API-key header. The
+proxy substitutes it only on requests to the listed hosts (`*.example.com` means any
+subdomain, as in the policy) that the policy allows, with the same Host/SNI/target check. A
+secret doesn't open anything: to let the agent push with a GitHub token you still need to
+`sandbox allow` the write. A host-provided secret counts as pinned on Anthropic/OpenAI hosts
+(e.g. an API key for `api.anthropic.com`). Changes apply live; an unreadable or invalid file is
+skipped (logged as `vault_error`).
+
+The audit log never shows values or placeholders: records say `"substituted": [{"kind":
+"vault", "sha256": "<12 hex>"}]` or `{"kind": "secret", "name": "GH"}`, and the header a value
+went into is redacted. `FLOW_FILE` captures are unredacted and contain the real values.
 
 ## Model API guard
 
@@ -277,8 +405,8 @@ Full-fidelity capture (large: hundreds of MB from one plugin install) is opt-in:
 `FLOW_FILE=+/logs/flows.mitm sandbox up`, then browse with `sandbox web`. **This file is
 unredacted**: it contains OAuth and API tokens. Delete it when done.
 
-`logs/`, `ca/` and `state/` are kept at 0700 and their files at 0600 (except the public CA
-cert), and all three are gitignored. The proxy rotates the log at 100 MB and keeps 5 old files
+`logs/`, `ca/`, `state/` and `secrets/` are kept at 0700 and their files at 0600 (except the
+public CA cert), and all four are gitignored. The proxy rotates the log at 100 MB and keeps 5 old files
 (`http-audit.jsonl.1` is the newest). Change this with `AUDIT_ROTATE_MB` and `AUDIT_KEEP` in
 `docker-compose.yml`. `sandbox logs`, `denied` and `policy-report` read only the current file.
 
@@ -293,7 +421,11 @@ cert), and all three are gitignored. The proxy rotates the log at 100 MB and kee
    secrets, and checking it out or building it runs its hooks, build scripts and editor or
    agent config on your Mac. `out` and `git-push` list such files, as a pointer, not a review.
 2. Anything inside the sandbox is readable by the agent, including the Claude/Codex tokens in
-   the volumes. Company and personal logins share one sandbox. If you need them separated, run
+   the volumes, unless the [credential vault](#credential-vault-and-secrets) is on: then they
+   hold placeholders, and the real tokens stay in the proxy's `state/vault.json` (logins made
+   before turning it on switch over at their next refresh). Even then the agent can use your
+   logins through the proxy, just not take them elsewhere. Company and personal logins share
+   one sandbox. If you need them separated, run
    a second copy of this checkout with its own `COMPOSE_PROJECT_NAME`, e.g.
    `COMPOSE_PROJECT_NAME=agent-portunus-personal sandbox up`
    (set it every time, e.g. in a shell alias; if using bind mode also use a separate `SANDBOX_DIR`). The project name keeps containers, volumes

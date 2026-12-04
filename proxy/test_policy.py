@@ -1,4 +1,5 @@
-"""Unit tests for policy.py, redact.py and pins.py. Run: python3 test_policy.py  (or `sandbox policy-test-suite`)."""
+"""Unit tests for policy.py, redact.py, pins.py, apiguard.py, uploads.py, approve.py and
+(imported from test_vault.py) vault.py. Run: python3 test_policy.py  (or `sandbox policy-test-suite`)."""
 import contextlib
 import io
 import os
@@ -14,6 +15,8 @@ import redact as R  # noqa: E402
 import pins as N  # noqa: E402
 import apiguard as G  # noqa: E402
 import uploads as U  # noqa: E402
+import approve as A  # noqa: E402
+from test_vault import *  # noqa: E402,F401,F403  (vault.py tests run with these)
 
 SAMPLE = """
 [github]
@@ -492,6 +495,125 @@ class RedactTests(unittest.TestCase):
         self.assertEqual(R.redact_text(r'{"secret":"a\"bc","n":1}'), '{"secret":"<redacted len=5>","n":1}')
 
 
+class RenderAndCheckUrlTests(unittest.TestCase):
+    """GET http://sandbox-mode.invalid/policy and /check (audit.py) are these two."""
+    NOW = 1_800_000_000
+    STRICT = ("# shipped notes\n[github]\ngithub.com GET,HEAD   # trailing note\n"
+              "github.com POST /*/*/git-upload-pack\n[off-group] off\nevil.example.com *\n")
+    LOCAL = (f"# secret-project notes\n[company]\ncorp.example.com * /api/**\n"
+             f"[tmp]\nfiles.example.org GET until={NOW + 23 * 60}\n"
+             f"gone.example.org GET until={NOW - 1}\n")
+
+    def setUp(self):
+        a, ea, ga = P.parse(self.STRICT, "strict.policy", now=self.NOW - 3600)
+        b, eb, gb = P.parse(self.LOCAL, "local.policy", now=self.NOW - 3600)
+        self.assertEqual(ea + eb, [])
+        self.p = P.Policy(a + b, {**ga, **gb})
+
+    def test_render(self):
+        out = self.p.render(self.NOW, mode="log, ends in 5 min")
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "# mode: log, ends in 5 min")
+        self.assertIn("https on port 443", lines[1])
+        self.assertIn("private addresses are always refused", lines[1])
+        self.assertIn("model-API-guard", lines[1])
+        body = [x for x in lines if x and not x.startswith("# ")]
+        self.assertEqual(body, [
+            "[github]", "github.com GET,HEAD /**", "github.com POST /*/*/git-upload-pack",
+            "[company]", "corp.example.com * /api/**",
+            "[tmp]", "files.example.org GET /**  # temporary: 23 min left",
+        ])
+        self.assertIn("# from strict.policy", lines)
+        self.assertIn("# from local.policy", lines)
+        self.assertLess(lines.index("# from strict.policy"), lines.index("[github]"))
+        self.assertLess(lines.index("[github]"), lines.index("# from local.policy"))
+        self.assertLess(lines.index("# from local.policy"), lines.index("[company]"))
+        for hidden in ("evil.example.com", "off-group", "gone.example.org", "notes", "trailing"):
+            self.assertNotIn(hidden, out)       # group off, expired, file comments
+        self.assertTrue(out.endswith("\n"))
+        # Every rule line parses back to the same rules (file syntax).
+        rules, errors, _ = P.parse(out)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(rules), 4)
+        # No mode given: no mode line. After expiry the temporary rule goes too.
+        later = self.p.render(self.NOW + 23 * 60)
+        self.assertNotIn("# mode:", later)
+        self.assertNotIn("files.example.org", later)
+        self.assertNotIn("[tmp]", later)
+
+    def test_render_empty_and_bounded(self):
+        self.assertIn("denies everything", P.Policy().render(self.NOW))
+        many = "".join(f"h{i}.example.com GET /{'x' * 40}\n" for i in range(10000))
+        rules, _, groups = P.parse(many, "local.policy")
+        out = P.Policy(rules, groups).render(self.NOW)
+        self.assertLessEqual(len(out), P.RENDER_MAX + 100)
+        self.assertIn("truncated", out.splitlines()[-1])
+
+    def check(self, method, url):
+        return self.p.check_url(method, url, self.NOW)
+
+    def test_check_url(self):
+        ok, why = self.check("GET", "https://github.com/o/r")
+        self.assertTrue(ok)
+        self.assertIn("[github] strict.policy line 3", why)
+        self.assertEqual(self.check("get", "https://GitHub.com./")[0], True)   # normalized
+        self.assertTrue(self.check("POST", "https://github.com/o/r/git-upload-pack")[0])
+        self.assertTrue(self.check("GET", "https://files.example.org/x")[0])
+        self.assertIn("temporary: 23 min left", self.check("GET", "https://files.example.org/x")[1])
+        cases = {
+            ("GET", "https://unknown.example.net/"): "not in the strict policy",
+            ("GET", "https://gone.example.org/"): "temporary rule expired",
+            ("GET", "https://evil.example.com/"): "not in the strict policy",       # group off
+            ("POST", "https://github.com/o/r/git-receive-pack"): "not allowed for github.com",
+            ("DELETE", "https://github.com/o/r"): "not allowed for github.com",     # method
+            ("GET", "https://corp.example.com/other"): "not allowed",                # path glob
+            ("GET", "https://corp.example.com/api/../admin"): "suspicious path",
+            ("GET", "http://github.com/"): "only https on port 443",
+            ("GET", "https://github.com:8443/"): "only https on port 443",
+            ("GET", "ftp://github.com/"): "only https on port 443",
+            ("GET", "https://140.82.112.3/"): "IP literal",
+            ("GET", "https://[2606:4700::1]/"): "IP literal",
+        }
+        for (m, u), want in cases.items():
+            ok, why = self.check(m, u)
+            self.assertIs(ok, False, (m, u, why))
+            self.assertIn(want, why, (m, u))
+        self.assertTrue(self.check("GET", "https://corp.example.com/api/v1/x?q=1")[0])
+        ok, why = self.check("POST", "https://github.com/a%0d%0aX-Injected:%201")
+        self.assertIs(ok, False)
+        self.assertTrue(why.isprintable(), why)               # one line, whatever the path
+        self.assertTrue(self.check("GET", "https://github.com:443/")[0])
+
+    def test_check_url_bad_input(self):
+        for m, u in (("FETCH", "https://github.com/"), ("", "https://github.com/"),
+                     ("GET", ""), ("GET", "github.com/x"), ("GET", "https:///x"),
+                     ("GET", "https://[::1/"), ("GET", "https://github.com:99999/"),
+                     ("GET", "https://github.com:x/"), ("GET", "https://github.com/a b"),
+                     ("GET", "https://github.com/\x00"), ("GET", "https://gíthub.com/"),
+                     ("GET", "https://github.com/" + "a" * P.CHECK_URL_MAX)):
+            ok, why = self.check(m, u)
+            self.assertIsNone(ok, (m, u))
+            self.assertTrue(why)
+
+    def test_parse_check_query(self):
+        self.assertEqual(P.parse_check_query("method=POST&url=https%3A%2F%2Fgithub.com%2Fa%3Fb%3D1"),
+                         ("POST", "https://github.com/a?b=1"))
+        self.assertEqual(P.parse_check_query("url=https://x.com/&method=GET"), ("GET", "https://x.com/"))
+        for q in ("", "url=https://x.com/", "method=GET", "method=GET&url=a&x=1",
+                  "method=GET&method=POST", "method=GET&url=a&url=b", "method=GET&&url=a",
+                  "garbage", "method=GET&url=" + "a" * (4 * P.CHECK_URL_MAX)):
+            self.assertIsNone(P.parse_check_query(q), q)
+
+    def test_cli_test_uses_check_url(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "strict.policy")
+            _write_atomic(f, self.STRICT.encode())
+            self.assertIn("IP literal", _run_cli(["--test", f, "GET", "https://1.2.3.4/"]))
+            self.assertIn("only https", _run_cli(["--test", f, "GET", "http://github.com/"]))
+            self.assertIn("ERROR", _run_cli(["--test", f, "GET", "nope"]))
+            self.assertTrue(_run_cli(["--test", f, "GET", "https://github.com/"]).startswith("ALLOW"))
+
+
 class ShippedPolicyTests(unittest.TestCase):
     """The committed policy file parses and behaves as documented."""
 
@@ -814,6 +936,46 @@ class UploadLimitTests(unittest.TestCase):
             self.assertTrue(second.allow(None, 100, now=3611)[0])
             second._db.close()
 
+    def test_window_refusal_reports_total(self):
+        u = U.UploadLimit(per_flow=2 * 1048576, per_window=3 * 1048576)
+        self.assertTrue(u.allow(None, 2 * 1048576, now=0)[0])
+        ok, why = u.allow(None, 1572864, now=1)
+        self.assertFalse(ok)
+        self.assertIn("3.5 MiB sent in the last hour", why)
+        self.assertIn("limit 3.0 MiB, LOG_UPLOAD_HOUR_MB", why)
+
+    def test_file_budget_uses_wal(self):
+        with tempfile.TemporaryDirectory() as d:
+            u = U.UploadLimit(100, 100, state_path=os.path.join(d, "uploads.sqlite3"))
+            self.assertTrue(u.allow(None, 1, now=0)[0])
+            self.assertEqual(u._db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            self.assertEqual(u._db.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
+            u._db.close()
+
+    def test_locked_budget_refuses_upload(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "uploads.sqlite3")
+            u = U.UploadLimit(100, 100, state_path=path)
+            self.assertTrue(u.allow(None, 1, now=0)[0])          # set up, WAL on
+            other = sqlite3.connect(path, isolation_level=None)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                t0 = time.monotonic()
+                ok, reason = u.allow(None, 1, now=1)
+                self.assertFalse(ok)
+                self.assertIn("cannot record", reason)
+                self.assertLess(time.monotonic() - t0, 0.9)      # short busy timeout
+                fresh = U.UploadLimit(100, 100, state_path=path)  # a fresh process too
+                self.assertFalse(fresh.allow(None, 1, now=1)[0])
+                if fresh._db is not None:
+                    fresh._db.close()
+                other.execute("ROLLBACK")
+            finally:
+                other.close()
+            self.assertTrue(u.allow(None, 1, now=2)[0])          # lock gone: works again
+            u._db.close()
+
     def test_unusable_budget_refuses_upload(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "uploads.sqlite3")
@@ -1089,6 +1251,222 @@ class ApiGuardTests(unittest.TestCase):
         self.assertFalse(G.check_message(bad)[0])
         self.assertFalse(G.check_message(bad.encode())[0])     # binary frame with JSON
         self.assertTrue(G.check_message(b"\xff\x00")[0])
+
+
+class ApproveWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.path = os.path.join(self.d, "approve-window")
+        self.w = A.ApproveWindow(self.path)
+
+    def write(self, data):
+        with open(self.path, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode())
+
+    def test_closed_unless_valid_near_future(self):
+        now = 1_800_000_000
+        self.assertFalse(self.w.is_open(now))                    # missing
+        for bad in ("", "\n", "abc", " 1800000030", "1800000030 ", "1800000030\n\n",
+                    "-1", "1.5e9", "0x6b49d200", b"\xff\xfe", "18000000301800000030"):
+            self.write(bad)
+            self.assertFalse(self.w.is_open(now), bad)
+        self.write(f"{now + 30}\n")
+        self.assertTrue(self.w.is_open(now))
+        self.assertEqual(self.w.until(now), now + 30)
+        self.write(str(now + 30))
+        self.assertTrue(self.w.is_open(now))
+        self.write(f"{now}\n")                                    # past (ends now)
+        self.assertFalse(self.w.is_open(now))
+        self.write(f"{now + A.WINDOW_MAX}\n")
+        self.assertTrue(self.w.is_open(now))
+        self.write(f"{now + A.WINDOW_MAX + 1}\n")                 # too far ahead
+        self.assertFalse(self.w.is_open(now))
+
+    def test_read_every_time_no_cache(self):
+        now = time.time()
+        self.write(f"{int(now) + 30}\n")
+        self.assertTrue(self.w.is_open())
+        os.unlink(self.path)
+        self.assertFalse(self.w.is_open())
+        self.write(f"{int(now) + 30}\n")
+        self.assertTrue(self.w.is_open())
+        self.assertFalse(self.w.is_open(now + 31))               # closes on the clock alone
+
+    def test_hold_seconds(self):
+        self.assertEqual(A.hold_seconds(None), 30)
+        for bad in ("", "abc", "-5", "1.5", "30s", "1e3"):
+            self.assertEqual(A.hold_seconds(bad), 30, bad)
+        self.assertEqual(A.hold_seconds("0"), 1)
+        self.assertEqual(A.hold_seconds("5"), 5)
+        self.assertEqual(A.hold_seconds("999"), 120)
+
+
+class HoldClassifierTests(unittest.TestCase):
+    def setUp(self):
+        rules, errors, groups = P.parse(SAMPLE)
+        self.p = P.Policy(rules, groups)
+
+    def req(self, host, method="GET", path="/", mode="strict", scheme="https", port=443, bad=False):
+        return A.request_holdable(mode, scheme, port, host, method, bad, self.p.check(host, method, path))
+
+    def test_connect(self):
+        self.assertTrue(A.connect_holdable("strict", "docs.example.org", 443, False))
+        self.assertFalse(A.connect_holdable("log", "docs.example.org", 443, False))
+        self.assertFalse(A.connect_holdable("strict", "docs.example.org", 443, True))
+        self.assertFalse(A.connect_holdable("strict", "docs.example.org", 80, False))
+        for ip in ("1.1.1.1", "2606:4700::1111", "[::1]", "127.0.0.1"):
+            self.assertFalse(A.connect_holdable("strict", ip, 443, False), ip)
+        self.assertFalse(A.connect_holdable("strict", "sandbox-mode.invalid", 443, False))
+        self.assertFalse(A.connect_holdable("strict", "localhost", 443, False))
+
+    def test_request(self):
+        self.assertTrue(self.req("docs.example.org"))                         # unknown host
+        self.assertTrue(self.req("github.com", "POST", "/o/r/git-receive-pack"))  # method/path
+        self.assertFalse(self.req("github.com"))                              # allowed: nothing to hold
+        self.assertFalse(self.req("docs.example.org", mode="log"))
+        self.assertFalse(self.req("docs.example.org", scheme="http", port=80))
+        self.assertFalse(self.req("docs.example.org", port=8443))
+        self.assertFalse(self.req("docs.example.org", bad=True))              # domain fronting
+        self.assertFalse(self.req("1.1.1.1"))
+        self.assertFalse(self.req("github.com", "GET", "/a/../b"))           # suspicious path
+        self.assertFalse(self.req("github.com", "PROPFIND", "/x"))           # no rule can allow it
+        self.assertFalse(self.req("sandbox-mode.invalid", "POST", "/log"))
+
+    def test_fixable_reasons(self):
+        for r in ("host x.example is not in the strict policy",
+                  "host x.example is not in the strict policy (its temporary rule expired)",
+                  "POST /a not allowed for github.com (allowed: GET,HEAD /**)"):
+            self.assertTrue(A.fixable_reason(r), r)
+        for r in ("credential not pinned (sha256 abc); run `sandbox login`",
+                  "model API guard: mcp_servers", "IP literal destinations are not allowed in strict mode",
+                  "port 80 is not allowed in strict mode", "non-public address 10.0.0.1",
+                  "dns failure: x", "Host 'a' does not match TLS SNI 'b' (domain fronting)",
+                  "only https on port 443 is allowed (http://x:80)", "raw TCP is not allowed in strict mode",
+                  "suspicious path '/a/../b' (dot segments / backslash)",
+                  "dns lookup refused: over the last hour", "", None):
+            self.assertFalse(A.fixable_reason(r), r)
+
+    def test_slots(self):
+        s = A.HoldSlots(total=4, per_host=2)
+        self.assertIsNone(s.acquire("a.example"))
+        self.assertIsNone(s.acquire("A.example."))
+        self.assertIn("a.example", s.acquire("a.example"))
+        self.assertIsNone(s.acquire("b.example"))
+        self.assertIsNone(s.acquire("c.example"))
+        self.assertIn("4 requests", s.acquire("d.example"))
+        s.release("a.example")
+        self.assertIsNone(s.acquire("d.example"))
+        for h in ("a.example", "b.example", "c.example", "d.example"):
+            s.release(h)
+        self.assertEqual(len(s), 0)
+        s.release("never.example")                                  # no underflow
+        self.assertEqual(len(s), 0)
+
+
+class ProposeTests(unittest.TestCase):
+    def test_unknown_host_read_only(self):
+        why = "host docs.example.org is not in the strict policy"
+        self.assertEqual(A.propose("docs.example.org", 443, None, None, why)[0], "docs.example.org GET,HEAD")
+        self.assertEqual(A.propose("Docs.Example.org.", None, "GET", "/a/b/c", why)[0],
+                         "docs.example.org GET,HEAD")
+        self.assertEqual(A.propose("x.example", 443, "POST", "/api/v1/upload/1",
+                                   "host x.example is not in the strict policy")[0],
+                         "x.example POST /api/v1/**")
+
+    def test_known_host_method_path(self):
+        why = "POST /o/r/git-receive-pack not allowed for github.com (allowed: GET,HEAD /**)"
+        self.assertEqual(A.propose("github.com", 443, "POST", "/o/r/git-receive-pack", why)[0],
+                         "github.com POST /o/r/**")
+        self.assertEqual(A.propose("github.com", 443, "GET", "/x",
+                                   "GET /x not allowed for github.com (allowed: POST /y)")[0],
+                         "github.com GET,HEAD /x")
+        self.assertEqual(A.propose("github.com", 443, "PUT", "/a/b",
+                                   "PUT /a/b not allowed for github.com (allowed: GET /)")[0],
+                         "github.com PUT /a/b")
+
+    def test_never_star_methods_and_valid(self):
+        for m in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS", "GET", "HEAD"):
+            rule, _ = A.propose("h.example", 443, m, "/a/b/c",
+                                f"{m} /a/b/c not allowed for h.example (allowed: GET /x)")
+            self.assertNotIn("*", rule.split()[1])
+            self.assertEqual(P.parse(rule)[1], [], rule)
+
+    def test_path_globs(self):
+        self.assertEqual(A.path_glob("/"), "/")
+        self.assertEqual(A.path_glob("/a"), "/a")
+        self.assertEqual(A.path_glob("/a/b"), "/a/b")
+        self.assertEqual(A.path_glob("/a/b/"), "/a/b/**")
+        self.assertEqual(A.path_glob("/a/b/c?q=secret"), "/a/b/**")
+        self.assertEqual(A.path_glob("/a%20b/c"), "/**")                  # no whitespace in rules
+        self.assertEqual(A.path_glob("/a/*x*/c"), "/a/**")                # no glob chars from the agent
+        self.assertEqual(A.path_glob("/a/%23/c"), "/a/**")
+        self.assertIsNone(A.path_glob("/a/../b"))
+
+    def test_unfixable(self):
+        for host, port, m, path, why in (
+                ("1.1.1.1", 443, None, None, "IP literal destinations are not allowed in strict mode"),
+                ("x.example", 80, None, None, "port 80 is not allowed in strict mode"),
+                ("x.example", 8443, None, None, "host x.example is not in the strict policy"),
+                ("x.example", 443, None, None, "non-public address 10.0.0.1"),
+                ("api.anthropic.com", 443, "POST", "/v1/messages", "credential not pinned (sha256 x)"),
+                ("api.anthropic.com", 443, "POST", "/v1/messages", "model API guard: web_fetch"),
+                ("x.example", 443, "GET", "/", "Host 'x.example' does not match TLS SNI 'y' (domain fronting)"),
+                ("x.example", 443, "POST", "/", "over the upload limit for one request"),
+                ("x.example", 443, "PROPFIND", "/", "PROPFIND / not allowed for x.example (allowed: GET /)"),
+                ("bad host", 443, None, None, "host bad host is not in the strict policy"),
+                ("sandbox-mode.invalid", 443, "POST", "/log", "mode endpoint: only POST /strict is allowed")):
+            self.assertIsNone(A.propose(host, port, m, path, why)[0], (host, why))
+
+    def test_check_rule(self):
+        self.assertIsNone(A.check_rule("docs.example.org GET,HEAD"))
+        self.assertIsNone(A.check_rule("api.example.org POST /v1/** /v2/x"))
+        for bad in ("docs.example.org", "1.1.1.1 GET", "*.example.org GET", "x.example GET until=1",
+                    "x.example GET a/b", "x.example FETCH", "x.example GET /a # c", "x.example GET /\x1b[2J"):
+            self.assertIsNotNone(A.check_rule(bad), bad)
+
+    def test_pick_from_log(self):
+        rules, _, groups = P.parse(SAMPLE)
+        pol = P.Policy(rules, groups)
+
+        def blocked(ts, host, reason, port=443):
+            return {"ts": f"2026-01-01T00:00:{ts:02d}Z", "type": "blocked", "host": host,
+                    "port": port, "reason": reason, "mode": "strict"}
+
+        recs = [
+            blocked(1, "docs.example.org", "host docs.example.org is not in the strict policy"),
+            blocked(2, "docs.example.org", "host docs.example.org is not in the strict policy"),
+            {"ts": "2026-01-01T00:00:03Z", "type": "http", "method": "POST", "host": "github.com",
+             "url": "https://github.com/o/r/git-receive-pack",
+             "policy": {"mode": "strict", "verdict": "deny",
+                        "reason": "POST /o/r/git-receive-pack not allowed for github.com (allowed: GET,HEAD /**)"}},
+            blocked(4, "1.1.1.1", "IP literal destinations are not allowed in strict mode", 80),
+            blocked(5, "intra.example", "host intra.example is not in the strict policy"),
+            blocked(6, "intra.example", "non-public address 10.1.2.3"),
+            blocked(7, "127.0.0.1", "IP literal destinations are not allowed in strict mode", 1),  # healthcheck
+            {"ts": "2026-01-01T00:00:08Z", "type": "http", "method": "GET", "host": "github.com",
+             "url": "https://github.com/x", "policy": {"mode": "strict", "verdict": "allow"}},
+            blocked(9, "evil\x1b[2J.example", "host evil\x1b[2J.example is not in the strict policy"),
+            blocked(10, "registry.npmjs.org", "host registry.npmjs.org is not in the strict policy"),  # allowed now
+        ]
+        lines = [json.dumps(r) for r in recs] + ["not json", ""]
+        rows = A.pick(lines, pol)
+        fix = [r for r in rows if r[0] == "F"]
+        unfix = [r for r in rows if r[0] == "U"]
+        self.assertEqual([r[3] for r in fix], ["github.com POST /o/r/**", "docs.example.org GET,HEAD"])
+        self.assertEqual(fix[1][1], 2)                                # grouped, counted
+        self.assertEqual({r[4] for r in unfix}, {"1.1.1.1", "intra.example", "evil\x1b[2j.example"})
+        self.assertNotIn("\x1b", "\n".join(A._tsv(r) for r in rows))   # CLI output is clean
+
+    def test_propose_held(self):
+        rec = {"type": "held", "id": "abc", "stage": "request", "host": "github.com", "port": 443,
+               "method": "POST", "path": "/o/r/git-receive-pack", "start": 10, "until": 40,
+               "reason": "POST /o/r/git-receive-pack not allowed for github.com (allowed: GET,HEAD /**)"}
+        row = A.propose_held(rec)
+        self.assertEqual(row[:4], ("F", "github.com POST /o/r/**", "github.com", "POST /o/r/git-receive-pack"))
+        self.assertEqual(row[5:], (40, 10, "abc"))
+        rules, _, groups = P.parse("github.com POST /o/r/**")
+        self.assertEqual(A.propose_held(rec, P.Policy(rules, groups))[0], "A")
+        self.assertIsNone(A.propose_held({**rec, "type": "blocked"}))
 
 
 if __name__ == "__main__":

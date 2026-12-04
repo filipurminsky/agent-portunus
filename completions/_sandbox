@@ -55,11 +55,13 @@ _sandbox() {
     'policy-test:what strict mode does with one request'
     'policy-report:what was or would be blocked'
     'policy-selftest:policy engine and pinning tests'
-    'denied:hosts strict mode refused'
+    'denied:hosts strict mode refused (--pick: choose rules to add)'
+    'approve:hold blocked requests and approve them here'
     'allow:allow a host in local.policy'
     'unallow:remove a host from local.policy'
     'login:open a credential login window'
-    'pins:list or clear credential pins'
+    'pins:list or clear credential pins and the vault'
+    'secret:set, list or remove a credential the proxy adds for a host'
     'help:usage'
   )
   if (( CURRENT == 2 )); then
@@ -105,8 +107,12 @@ _sandbox() {
     vm) (( CURRENT == 3 )) && _values 'vm command' start stop status delete ;;
     up) _values -w 'service' proxy sandbox docker ;;
     logs) (( CURRENT == 3 )) && _values 'option' -f ;;
+    denied) (( CURRENT == 3 )) && _values 'option' --pick ;;
     login) (( CURRENT == 3 )) && _values 'login' close ;;
     pins) (( CURRENT == 3 )) && _values 'pins' clear ;;
+    secret) if (( CURRENT == 3 )); then _values 'secret command' set list rm
+            elif (( CURRENT == 4 )) && [[ $words[3] != list ]]; then _message 'NAME'
+            elif [[ $words[3] == set ]]; then _message 'host'; fi ;;
     policy-test) (( CURRENT == 3 )) && _values 'method' GET HEAD POST PUT PATCH DELETE ;;
     exec) _normal ;;
   esac

@@ -46,6 +46,9 @@ The model doesn't have to be malicious for that to go wrong:
 - **Your accounts only.** Model API requests must carry credentials you logged in with,
   so a hijacked agent can't ship your code to an attacker's API account. Provider
   features that would fetch arbitrary URLs on the agent's behalf are refused.
+- **Credentials stay outside (opt-in).** With `SANDBOX_CREDENTIAL_VAULT=1` the sandbox gets
+  placeholders for its Claude and Codex logins and the proxy adds the real tokens on the way
+  out; `sandbox secret set` does the same for an API key or token for other hosts.
 - **Every request is on record.** The proxy writes an audit log of all traffic, with
   credentials redacted, so you can see what the agent did and what was denied.
 - **Commits come out through a gate.** Changes leave as git bundles imported into your
@@ -162,6 +165,12 @@ sandbox out-pipeline         # out, then git-push in one go (still shows the com
 
 The full loop (review feedback, after the merge, shell completion) is in
 [docs/workflows.md](docs/workflows.md#commit-push-open-a-pull-request).
+
+When strict mode refuses a host the task needs, run `sandbox denied --pick` on the host:
+it numbers the refusals a rule would fix, each with the narrowest rule, and adds the ones
+you pick (30 minutes by default). Or keep `sandbox approve` running in a spare terminal
+while the agent works: such requests then wait (30 s) until you answer y / p / e / n there.
+See [Approving a refused destination](docs/security.md#approving-a-refused-destination).
 
 Run `sandbox logs` on the host to see recent requests. Use `sandbox down` when
 finished. Your workspace and logins persist across restarts and `sandbox down`.

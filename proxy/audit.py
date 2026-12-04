@@ -11,7 +11,12 @@ Env:
   AUDIT_KEEP      rotated files kept: AUDIT_LOG.1 (newest) .. .N (default 5)
   POLICY_DIR      directory with "mode", "strict.policy", optional "local.policy" (merged),
                   "pin-window" (default /policy)
-  PIN_STATE_DIR   writable, proxy-only directory for pins.json (default /state)
+  PIN_STATE_DIR   writable, proxy-only directory for pins.json, vault.json (default /state)
+  CREDENTIAL_VAULT  "1": token endpoint responses hand the client placeholders, the real
+                  tokens stay in $PIN_STATE_DIR/vault.json (vault.py); default "0"
+  SECRETS_DIR     read-only, proxy-only directory of host-written secrets (default /secrets)
+  APPROVE_HOLD_SECONDS  how long a held request waits for approval (default 30, 1..120;
+                  invalid = default). See approve.py and the Hold addon below.
 
 Credential redaction (redact.py) always applies, whatever AUDIT_BODIES says: values of
 keys like access_token, refresh_token, code, password, api_key, ... in query strings, JSON
@@ -42,6 +47,15 @@ Credential pinning (pins.py): requests to Anthropic/OpenAI hosts may carry only 
 credentials (strict: denied, log: tagged would-deny). Pins are learned inside a login window
 opened from the host (`sandbox login`) and from token refreshes made with pinned tokens.
 
+Hold-and-approve (approve.py): while the host-written $POLICY_DIR/approve-window is open
+(`sandbox approve` runs) and the mode is strict, a refusal that only a missing rule causes is
+held (logged as "held") until the host adds a rule, the window closes, or the hold times out.
+Then the normal evaluation runs from scratch, so a hold never skips a check.
+
+Credential vault and secrets (vault.py): placeholders in credential headers (and the refresh
+field of token requests) are swapped for real values on requests to a verified host they
+belong to, and swapped back if the strict policy doesn't allow the request.
+
 Fail closed: an unexpected exception in any hook kills the flow (or refuses the upstream
 connection) instead of letting traffic through unchecked or unlogged.
 """
@@ -53,6 +67,7 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -64,10 +79,12 @@ from mitmproxy import http, tcp, tls  # noqa: E402
 from mitmproxy.proxy import server_hooks  # noqa: E402
 
 import apiguard  # noqa: E402
+import approve  # noqa: E402
 import pins as pinmod  # noqa: E402
 import policy as pol  # noqa: E402
 import redact  # noqa: E402
 import uploads  # noqa: E402
+import vault as vaultmod  # noqa: E402
 
 LOG_PATH = os.environ.get("AUDIT_LOG", "/logs/http-audit.jsonl")
 MAX_BODY = int(os.environ.get("AUDIT_MAX_BODY", "65536"))
@@ -152,22 +169,47 @@ def _pins_error(msg: str) -> None:
 
 PINS = pinmod.PinStore(os.path.join(STATE_DIR, "pins.json"), on_error=_pins_error)
 WINDOW = pinmod.LoginWindow(os.path.join(POLICY_DIR, "pin-window"))
+
+
+def _vault_error(msg: str) -> None:
+    _write({"ts": _ts(), "type": "vault_error", "error": msg})
+
+
+# Credential vault (vault.py): off = no new placeholders, existing ones are still swapped back.
+VAULT_ON, _VAULT_WARNING = vaultmod.parse_switch(os.environ.get("CREDENTIAL_VAULT"))
+VAULT = vaultmod.Vault(os.path.join(STATE_DIR, "vault.json"), on_error=_vault_error)
+SECRETS = vaultmod.SecretStore(os.environ.get("SECRETS_DIR", "/secrets"), on_error=_vault_error)
+_write({"ts": _ts(), "type": "vault", "event": "config", "enabled": VAULT_ON, "entries": len(VAULT),
+        **({"warning": _VAULT_WARNING} if _VAULT_WARNING else {})})
 # Log mode: limits on what goes to destinations strict mode would refuse (uploads.py).
 UPLOADS = uploads.UploadLimit.from_env(os.path.join(STATE_DIR, "uploads.sqlite3"))
+# Hold-and-approve: the window only the host writes (`sandbox approve`), how long a hold
+# lasts, and the cap on concurrent holds.
+APPROVE = approve.ApproveWindow(os.path.join(POLICY_DIR, approve.WINDOW_NAME))
+HOLD_SECONDS = approve.hold_seconds(os.environ.get("APPROVE_HOLD_SECONDS"))
+HOLDS = approve.HoldSlots()
 # http://sandbox-mode.invalid/ (through the proxy): the proxy itself answers with the egress
 # mode, so the agent can say so when log mode is on (sandbox/agent-instructions.md). Nothing it
 # couldn't find out by trying a host; .invalid never resolves, so no one else can answer.
 # POST /strict ends log mode early. Nothing there can turn log mode on: that stays on the host.
+# Read-only: GET /policy (the rules in force, no file comments) and GET /check?method=&url=
+# (strict verdict for one request, from the policy alone), so the agent can look before it tries.
 MODE_HOST = "sandbox-mode.invalid"
 
 
 def _mode_endpoint(flow: http.HTTPFlow) -> None:
     req = flow.request
-    path = req.path.split("?", 1)[0]
+    path, _, query = req.path.partition("?")
     status = 200
     if req.method in ("GET", "HEAD") and path == "/":
         flow.metadata["audit_skip"] = True
         text = MODE.describe()
+    elif req.method in ("GET", "HEAD") and path == "/policy":
+        flow.metadata["audit_skip"] = True   # reads, not egress (like GET /)
+        text = POLICY.get().render(mode=MODE.describe()).rstrip("\n")
+    elif req.method in ("GET", "HEAD") and path == "/check":
+        flow.metadata["audit_skip"] = True
+        status, text = _check_endpoint(query)
     elif req.method == "POST" and path == "/strict":
         changed, err = MODE.end_log()
         text = "strict" + (" (log mode ended)" if changed and not err else "")
@@ -180,7 +222,9 @@ def _mode_endpoint(flow: http.HTTPFlow) -> None:
             flow.metadata["audit_skip"] = True
     else:
         status = 403
-        text = 'blocked by sandbox: only "strict" can be set from the sandbox (POST /strict); log mode is switched on the host'
+        text = ('blocked by sandbox: only "strict" can be set from the sandbox (POST /strict); log mode'
+                ' is switched on the host. Read-only: GET / (mode), GET /policy (rules),'
+                ' GET /check?method=METHOD&url=URL')
         _write({"ts": _ts(), "type": "blocked", "host": MODE_HOST, "method": req.method,
                 "path": path[:120], "reason": "mode endpoint: only POST /strict is allowed",
                 "mode": MODE.get()})
@@ -191,11 +235,28 @@ def _mode_endpoint(flow: http.HTTPFlow) -> None:
          **({"x-sandbox-policy": "deny"} if status == 403 else {})})
 
 
-def _headers(h) -> dict:
+CHECK_REPLY_MAX = 4096
+
+
+def _check_endpoint(query: str) -> tuple[int, str]:
+    """GET /check?method=M&url=U: the strict-mode verdict for one request, from the policy
+    alone (policy.Policy.check_url: no DNS, no upstream connection). One line."""
+    parsed = pol.parse_check_query(query)
+    ok, reason = (None, "") if parsed is None else POLICY.get().check_url(*parsed)
+    if ok is None:
+        return 400, (f"bad request: {reason}; " if reason else "bad request; ") + pol.CHECK_USAGE
+    text = (f"{'allow' if ok else 'deny'} {reason} (strict-mode verdict; mode now: {MODE.describe()};"
+            " private addresses, pinned credentials and the model API guard are checked on the"
+            " real request)")
+    return 200, text[:CHECK_REPLY_MAX]
+
+
+def _headers(h, also=()) -> dict:
+    """also: more header names to redact (those a credential was substituted into)."""
     out: dict = {}
     for k, v in h.items(multi=True):
         kl = k.lower()
-        if kl in SENSITIVE or redact.is_sensitive(kl):   # always: there is no off switch
+        if kl in SENSITIVE or redact.is_sensitive(kl) or kl in also:   # always: no off switch
             v = f"<redacted len={len(v)}>"
         elif kl in URL_HEADERS:
             v = redact.redact_url(v, keep_query=BODIES)[0]
@@ -265,6 +326,8 @@ _TARGET: dict[str, str] = {}
 _REVOKED: set[str] = set()
 # server connection ids that must not be opened (raw TCP refused before connecting)
 _DENY_SERVER: set[str] = set()
+# server connection id -> how its hold ended, for the "blocked" record (Hold addon)
+_HELD_SERVER: dict[str, dict] = {}
 # client connection ids that sent the container healthcheck probe (its refusal isn't logged)
 _PROBE_CLIENT: set[str] = set()
 HEALTHCHECK_UA = "sandbox-proxy-healthcheck"
@@ -375,8 +438,9 @@ def _evaluate(flow: http.HTTPFlow) -> tuple[bool, str]:
         return False, bad
     ok, reason = POLICY.get().check(host, req.method, req.path)
     if ok and pinmod.is_pinned_host(host):
+        trusted = flow.metadata.get("vault_trusted") or ()   # host-provided secrets (vault.py)
         for cred in pinmod.header_credentials(req.headers.items(multi=True)):
-            if not PINS.has(cred):
+            if pinmod.digest(cred) not in trusted and not PINS.has(cred):
                 return False, (f"credential not pinned (sha256 {pinmod.short(cred)}); "
                                "run `sandbox login` on the host to pin your own login")
         # A WebSocket handshake (request hook), or one already open (websocket_message
@@ -435,6 +499,186 @@ def _pin_learn_request(flow: http.HTTPFlow, host: str) -> None:
         flow.metadata["pin_trust"] = "lineage"
 
 
+async def _hold(stage: str, host: str, port: int, method: str | None, path: str | None,
+                reason: str, refused, gone) -> dict:
+    """Hold a refusal while the approve window is open: log a "held" record, then re-check
+    every HOLD_POLL s until refused() is False (the host added a rule), the window closes,
+    the mode is no longer strict, the client is gone(), or HOLD_SECONDS pass. Decides
+    nothing: the caller's normal evaluation runs afterwards. Returns what to add to the final
+    record."""
+    why = HOLDS.acquire(host)
+    if why:
+        return {"held": False, "hold": why}
+    hid, start, t0 = secrets.token_hex(6), time.time(), time.monotonic()
+    try:
+        _write({"ts": _ts(start), "type": "held", "id": hid, "stage": stage, "host": host,
+                "port": port, "method": method, "path": path, "reason": reason,
+                "start": int(start), "until": int(start + HOLD_SECONDS), "mode": "strict"})
+        while True:
+            await asyncio.sleep(approve.HOLD_POLL)
+            if MODE.get() != "strict":
+                result = "mode changed"
+            elif not refused():
+                result = "allowed"
+            elif gone():
+                result = "client gone"
+            elif not APPROVE.is_open():
+                result = "window closed"
+            elif time.monotonic() - t0 >= HOLD_SECONDS:
+                result = "timeout"
+            else:
+                continue
+            break
+    finally:
+        HOLDS.release(host)
+    waited = round((time.monotonic() - t0) * 1000)
+    if result == "allowed":
+        _write({"ts": _ts(), "type": "held-allowed", "id": hid, "host": host, "port": port,
+                "method": method, "path": path, "waited_ms": waited})
+    return {"held": True, "hold_id": hid, "hold_result": result}
+
+
+def _connect_hold(data: server_hooks.ServerConnectionHookData):
+    """The hold for an upstream connection, or None: strict, hostname on 443, not in the
+    policy (no IP literal, other port, raw TCP; nothing is resolved while held)."""
+    if data.server.address is None or data.server.id in _DENY_SERVER or not APPROVE.is_open():
+        return None
+    host, port = data.server.address
+    if not approve.connect_holdable(MODE.get(), host, port, POLICY.get().host_known(host)):
+        return None
+    h = pol.norm_host(host)
+    return _hold("connect", h, port, None, None, f"host {h} is not in the strict policy",
+                 lambda: not POLICY.get().host_known(h),
+                 lambda: data.client.timestamp_end is not None)
+
+
+def _request_hold(flow: http.HTTPFlow):
+    """The hold for one request, or None: strict, https on 443, Host = SNI = target, and
+    refused only by Policy.check (host or method/path not in the policy)."""
+    req = flow.request
+    if _is_probe(flow) or not APPROVE.is_open():
+        return None
+    host = _req_host(flow)
+    if host == MODE_HOST:
+        return None
+    verdict = POLICY.get().check(host, req.method, req.path)
+    if not approve.request_holdable(MODE.get(), req.scheme, req.port, host, req.method,
+                                    bool(_identity_mismatch(flow, require_target=False)), verdict):
+        return None
+    return _hold("request", host, req.port, req.method, req.path.split("?", 1)[0][:200], verdict[1],
+                 lambda: not POLICY.get().check(host, req.method, req.path)[0],
+                 lambda: flow.client_conn.timestamp_end is not None or flow.error is not None)
+
+
+class Hold:
+    """Runs before Audit (see `addons`): it may only delay a refusal, never decide one.
+    Audit's hooks then evaluate the connection / request from scratch."""
+
+    @_fail_closed
+    async def server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
+        hold = _connect_hold(data)
+        if hold is not None:
+            _HELD_SERVER[data.server.id] = await hold
+
+    @_fail_closed
+    def server_disconnected(self, data: server_hooks.ServerConnectionHookData) -> None:
+        _HELD_SERVER.pop(data.server.id, None)
+
+    @_fail_closed
+    async def request(self, flow: http.HTTPFlow) -> None:
+        hold = _request_hold(flow)
+        if hold is not None:
+            flow.metadata["hold"] = await hold
+
+
+def _substitute(flow: http.HTTPFlow, host: str):
+    """Swap vault placeholders and portunus-secret-NAME for real values (vault.py), only on
+    https:443 to a verified host: Host == SNI == connection target, checked here, before any
+    substitution. Returns a function that undoes it, or None if nothing was substituted."""
+    req = flow.request
+    if req.scheme != "https" or req.port != 443 or _identity_mismatch(flow, require_target=True):
+        return None
+    fam = vaultmod.family(host)
+
+    def resolve(tok: str):
+        if fam and vaultmod.is_placeholder_shaped(tok):
+            real = VAULT.lookup(tok, fam)
+            if real is not None:
+                return real, {"kind": "vault", "sha256": pinmod.short(real)}
+        s = SECRETS.lookup(tok, host)
+        return (s[1], {"kind": "secret", "name": s[0]}) if s else None
+
+    subs, trusted, names, fields = [], set(), set(), []
+    for k, v in req.headers.fields:
+        name = k.decode("latin-1")
+        r = vaultmod.substitute_header(name, v.decode("utf-8", "surrogateescape"), resolve)
+        if r is None:
+            fields.append((k, v))
+            continue
+        fields.append((k, r[0].encode("utf-8", "surrogateescape")))
+        subs += r[1]
+        names.add(name.lower())
+        if all(info["kind"] == "secret" for info, _ in r[1]):
+            trusted.update(pinmod.digest(c) for c in r[2])   # the user's own: no pin needed
+    body = None
+    if pinmod.is_token_endpoint(host, req.method, req.path):
+        try:
+            rb = vaultmod.substitute_lineage_body(req.get_content(strict=True), resolve)
+        except ValueError:
+            rb = None                     # undecodable: left as is
+        if rb is not None:
+            body, bsubs = rb
+            subs += bsubs
+    if not subs:
+        return None
+    old_headers, old_raw = req.headers.copy(), req.raw_content
+    req.headers.fields = tuple(fields)
+    if body is not None:
+        req.content = body                # re-encodes, updates content-length
+    infos = list({json.dumps(i, sort_keys=True): i for i, _ in subs}.values())
+    # Lists, not sets: metadata is serialized with the flow (FLOW_FILE).
+    flow.metadata.update(vault_trusted=sorted(trusted), vault_headers=sorted(names), substituted=infos)
+
+    def undo() -> None:
+        req.headers = old_headers
+        req.raw_content = old_raw
+        flow.metadata.update(vault_trusted=[], vault_headers=[],
+                             substituted=[{**i, "undone": "not allowed by the strict policy"}
+                                          for i in infos])
+    return undo
+
+
+def _vault_response(flow: http.HTTPFlow, host: str) -> None:
+    """Vault mode: the client gets placeholders for the tokens a token endpoint returns
+    (pinned before this, as before). Anything that can't be rewritten is refused (502)."""
+    fam = vaultmod.family(host)
+    path = flow.request.path.split("?", 1)[0][:120]
+    issued: list[tuple[str, bool]] = []
+
+    def issue(real: str) -> str:
+        ph, new = VAULT.issue(real, fam, host)
+        issued.append((real, new))
+        return ph
+
+    try:
+        if fam is None or flow.response.stream:
+            raise vaultmod.RewriteError("not a provider host" if fam is None else "streamed")
+        new, reals = vaultmod.rewrite_token_response(flow.response.get_content(strict=True), issue)
+    except ValueError as e:               # RewriteError, or an invalid content-encoding
+        reason = f"credential vault: token response refused ({str(e)[:120]})"
+        _write({"ts": _ts(), "type": "blocked", "host": host, "path": path, "reason": reason})
+        flow.response = http.Response.make(
+            502, f"blocked by sandbox: {reason}\n".encode(),
+            {"content-type": "text/plain; charset=utf-8", "x-sandbox-policy": "deny"})
+        return
+    if reals:
+        flow.response.content = new      # re-encodes, updates content-length
+    for real, new_entry in issued:
+        _write({"ts": _ts(), "type": "vault", "event": "issued" if new_entry else "reissued",
+                "host": host, "path": path, "family": fam, "sha256": pinmod.short(real),
+                "pinned": pinmod.digest(real) in PINS.pins, "entries": len(VAULT)})
+
+
 class Audit:
     @_fail_closed
     async def server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
@@ -482,7 +726,7 @@ class Audit:
             if data.client.id in _PROBE_CLIENT and (host, port) == ("127.0.0.1", 1):
                 return  # healthcheck probe: refused as usual, just not logged
             _write({"ts": _ts(), "type": "blocked", "host": host, "port": port,
-                    "reason": reason, "mode": mode})
+                    "reason": reason, "mode": mode, **_HELD_SERVER.pop(data.server.id, {})})
 
     @_fail_closed
     def server_disconnected(self, data: server_hooks.ServerConnectionHookData) -> None:
@@ -514,12 +758,17 @@ class Audit:
         if host == MODE_HOST:
             _mode_endpoint(flow)
             return
+        # Placeholders -> real values first (vault.py), so pinning and the API guard see the
+        # real ones; undone below if the strict policy doesn't allow the request.
+        undo = _substitute(flow, host)
         # Learning needs a verified provider identity in every mode: in log mode a fronted
         # request is still forwarded (would-deny), to a server the agent picked.
         if pinmod.is_pinned_host(host) and flow.request.scheme == "https" \
                 and flow.request.port == 443 and not _identity_mismatch(flow, require_target=False):
             _pin_learn_request(flow, host)
         ok, reason = _evaluate(flow)
+        if not ok and undo:
+            undo()
         if ok:
             flow.metadata["policy"] = {"mode": mode, "verdict": "allow", "rule": reason}
         elif mode == "strict":
@@ -546,7 +795,10 @@ class Audit:
         # so clients still get incremental output. Only the size is kept unless
         # AUDIT_BODIES=1.
         ctype = flow.response.headers.get("content-type", "")
-        if "text/event-stream" in ctype:
+        # Token endpoint responses are never streamed: pinning and the vault rewrite need
+        # the whole body before the client gets any of it.
+        if "text/event-stream" in ctype and not pinmod.is_token_endpoint(
+                _req_host(flow), flow.request.method, flow.request.path):
             buf = bytearray()
             flow.metadata["audit_stream"] = buf
             flow.metadata["audit_stream_total"] = 0
@@ -569,6 +821,12 @@ class Audit:
                 and pinmod.is_token_endpoint(_req_host(flow), flow.request.method, flow.request.path):
             for tok in pinmod.token_values(_decoded(flow.response)):
                 _pin(tok, how, flow, _req_host(flow))
+        # Whatever the trust: a real token never reaches the client in vault mode (untrusted
+        # ones are vaulted unpinned, so their placeholders are refused like the tokens were).
+        # Not the proxy's own refusal (the request never left).
+        if VAULT_ON and (flow.metadata.get("policy") or {}).get("verdict") != "deny" \
+                and pinmod.is_token_endpoint(_req_host(flow), flow.request.method, flow.request.path):
+            _vault_response(flow, _req_host(flow))
         self._log(flow)
 
     @_fail_closed
@@ -590,7 +848,7 @@ class Audit:
             "host": req.pretty_host,
             "http_version": req.http_version,
             "policy": flow.metadata.get("policy"),
-            "req_headers": _headers(req.headers),
+            "req_headers": _headers(req.headers, flow.metadata.get("vault_headers") or ()),
             "req_body": _body(_decoded(req), req.headers.get("content-type", "")),
         })
         if resp is not None:
@@ -606,8 +864,11 @@ class Audit:
                 rec["resp_body"] = _body(_decoded(resp), ctype)
             if resp.timestamp_end:
                 rec["duration_ms"] = round((resp.timestamp_end - req.timestamp_start) * 1000)
+        if flow.metadata.get("substituted"):
+            rec["substituted"] = flow.metadata["substituted"]   # names / hash prefixes only
         if flow.error:
             rec["error"] = str(flow.error)
+        rec.update(flow.metadata.get("hold") or {})
         _write(rec)
 
     @_fail_closed
@@ -725,4 +986,4 @@ class Audit:
                 "error": data.conn.error})
 
 
-addons = [Audit()]
+addons = [Hold(), Audit()]   # order matters: Hold only delays, Audit decides

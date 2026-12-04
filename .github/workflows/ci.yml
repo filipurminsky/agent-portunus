@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Policy engine, redaction, pinning, model API guard (host Python)
+      - name: Policy engine, redaction, pinning, model API guard, hold-and-approve (host Python)
         run: python3 -I proxy/test_policy.py
       - name: Shell syntax
         run: |

@@ -131,6 +131,10 @@ for f in sorted(glob.glob("/addon/*.py")):
     st_is "$who: no-new-privileges" "$(jq -r '.[0].HostConfig.SecurityOpt // [] | any(startswith("no-new-privileges"))' <<<"$j")" true
   done
   st_is "proxy: read-only root filesystem" "$(jq -r '.[0].HostConfig.ReadonlyRootfs' <<<"$pj")" true
+  # Host-provided secrets (sandbox secret): read-only, proxy only (the sandbox's mounts are
+  # checked against an allowlist below).
+  st_is "proxy: secrets/ mounted read-only at /secrets" \
+    "$(jq -r '[.[0].Mounts[] | select(.Destination == "/secrets") | (.Source | endswith("/secrets")) and (.RW | not)] | . == [true]' <<<"$pj")" true
   st_is "sandbox: pids/memory limits set" \
     "$(jq -r '.[0].HostConfig | (.PidsLimit // 0) > 0 and (.Memory // 0) > 0' <<<"$sj")" true
 
@@ -174,7 +178,8 @@ for f in sorted(glob.glob("/addon/*.py")):
   esac
 
   # Host-side secrets: owner-only.
-  for f in logs:700 ca:700 state:700 logs/http-audit.jsonl:600 ca/mitmproxy-ca.pem:600 state/pins.json:600; do
+  for f in logs:700 ca:700 state:700 secrets:700 logs/http-audit.jsonl:600 ca/mitmproxy-ca.pem:600 \
+           state/pins.json:600 state/vault.json:600; do
     [[ -e "${f%:*}" ]] || continue
     got=$(stat -c %a "${f%:*}" 2>/dev/null || stat -f %Lp "${f%:*}")
     st_is "${f%:*} is mode ${f#*:}" "$got" "${f#*:}"
@@ -295,15 +300,27 @@ st_strict() {
   local allowed_url="https://raw.githubusercontent.com/filipurminsky/agent-portunus/c686b9c22ce3099c2c8254455cb96dfc1be48214/README.md"
   echo "Strict mode"
   st_is "the proxy tells the agent the mode (http://sandbox-mode.invalid/)" "$(st_mode_endpoint)" strict
+  st_policy_endpoint
   read -r -a r <<< "$(st_curl "$allowed_url")"
   st_is "allowed: GET $allowed_url" "${r[*]}" "200 0"
   st_log "  ...logged as allow" \
     ".type == \"http\" and .method == \"GET\" and .url == \"$allowed_url\" and .status == 200 and .policy.mode == \"strict\" and .policy.verdict == \"allow\"" \
     raw.githubusercontent.com
 
+  local t0; t0=$(date +%s)
   st_refused "host not in policy: example.com" https://example.com/
   st_log "  ...refused at connect, not in policy" \
     '.type == "blocked" and .host == "example.com" and (.reason | test("not in the strict policy"))' example.com
+  # Hold-and-approve is off unless `sandbox approve` runs: then nothing is held.
+  if [[ -e policy/approve-window ]]; then
+    st_note "sandbox approve is running: skipped the not-held checks"
+  else
+    if (( $(date +%s) - t0 < 8 )); then st_ok "  ...at once (no approve window: not held)"
+    else st_bad "  ...at once (no approve window: not held)" "took $(( $(date +%s) - t0 )) s"; fi
+    if st_records | jq -e -s 'any(.[]; .type == "held")' >/dev/null 2>&1; then
+      st_bad "  ...no held record without an approve window" "found one"
+    else st_ok "  ...no held record without an approve window"; fi
+  fi
 
   read -r -a r <<< "$(st_curl -X POST https://api.github.com$p)"
   st_is "method not allowed: POST api.github.com (403, never sent upstream)" "${r[0]}" 403
@@ -416,6 +433,28 @@ st_temporary() {
 # What http://sandbox-mode.invalid/ says from inside the sandbox (answered by the proxy).
 st_mode_endpoint() {
   compose exec -T -u agent sandbox curl -s -m 10 http://sandbox-mode.invalid/ </dev/null 2>/dev/null | cut -d, -f1
+}
+
+# The agent can read the rules in force and ask for one verdict (read-only, answered by the
+# proxy without any upstream connection); anything else there stays 403.
+st_policy_endpoint() {
+  local out
+  out=$(compose exec -T -u agent sandbox curl -s -m 10 http://sandbox-mode.invalid/policy </dev/null 2>/dev/null || true)
+  st_is "GET /policy lists the shipped rules (api.anthropic.com)" \
+    "$(grep -c '^api\.anthropic\.com GET,HEAD /\*\*$' <<<"$out")" 1
+  st_is "  ...starts with the mode" "${out%%$'\n'*}" "# mode: strict"
+  st_is "  ...copies no comments from the files" "$(grep -c '^# Strict egress policy' <<<"$out")" 0
+  out=$(compose exec -T -u agent sandbox curl -s -m 10 -G -d method=POST \
+    --data-urlencode url=https://github.com/o/r/git-receive-pack \
+    http://sandbox-mode.invalid/check </dev/null 2>/dev/null || true)
+  st_is "GET /check: a git push to github.com is denied" "${out%% *}" deny
+  out=$(compose exec -T -u agent sandbox curl -s -m 10 -o /dev/null -w '%{http_code}' \
+    'http://sandbox-mode.invalid/check?method=GET' </dev/null 2>/dev/null || true)
+  st_is "GET /check without a url: 400" "$out" 400
+  out=$(compose exec -T -u agent sandbox curl -s -m 10 -o /dev/null -w '%{http_code}' \
+    -X POST http://sandbox-mode.invalid/policy </dev/null 2>/dev/null || true)
+  st_is "POST /policy: 403" "$out" 403
+  st_log "  ...logged as blocked" '.type == "blocked" and .host == "sandbox-mode.invalid" and .path == "/policy"'
 }
 
 st_logmode() {

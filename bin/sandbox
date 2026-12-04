@@ -2416,10 +2416,9 @@ Environment:
                     recorded owner (made before ownership tracking); once, e.g. with status
   SANDBOX_VM_CPUS / SANDBOX_VM_MEMORY (GiB) / SANDBOX_VM_DISK (GiB)
                     applied by vm start (defaults 6 / 16 / 100; the disk can only grow)
-  SANDBOX_CREDENTIAL_VAULT=1  with up: Claude / Codex logins hand the sandbox placeholders;
-                    the real tokens stay in state/vault.json, proxy only (default 0: off; any
-                    other value is off with a warning in the audit log). Off still swaps the
-                    placeholders already issued
+  SANDBOX_CREDENTIAL_VAULT=0  with up: disable new Claude / Codex placeholders. Default 1
+                    keeps real tokens in the proxy-only state/vault.json. An invalid value
+                    disables issuance with an audit warning. Existing placeholders still work.
   AUDIT_BODIES=1    with up: also log request/response bodies (default: metadata only)
   FLOW_FILE=/logs/flows.mitm   with up: record full flows for "sandbox web". UNREDACTED: tokens,
                     API keys and bodies are written to logs/; delete the file when done

@@ -45,7 +45,7 @@ regression unless the user explicitly asked for it. Read
 | `policy/approve-window` | approve window end (epoch s, now+30, refreshed every 10 s; missing/invalid/past/>120 s ahead = closed), written only by `sandbox approve` while it runs (tmp file `.approve-window.tmp`, lock `.approve.lock/`), gitignored |
 | `policy/mode-until` | when log mode ends (epoch s or `never`; missing/invalid/past = strict), written by `sandbox mode log`, gitignored |
 | `state/pins.json` | SHA-256 hashes of pinned AI credentials; proxy-only mount, gitignored |
-| `state/vault.json` | credential vault: real Claude/Codex tokens behind the sandbox's placeholders (`SANDBOX_CREDENTIAL_VAULT=1`); proxy-only mount, 0600, gitignored |
+| `state/vault.json` | credential vault: real Claude/Codex tokens behind the sandbox's placeholders (enabled by default); proxy-only mount, 0600, gitignored |
 | `secrets/` | host secrets written by `sandbox secret set` (0700, files 0600); read-only in the proxy only, never in the sandbox; gitignored |
 | `state/uploads.sqlite3` | rolling log-mode upload counts by second, shared across proxy restarts; proxy-only mount, gitignored |
 | `state/mode-ended` | written by the proxy when the agent ends log mode (`POST http://sandbox-mode.invalid/strict`): copy of mode-until; removed by `sandbox mode`; gitignored |

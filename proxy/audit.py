@@ -13,7 +13,7 @@ Env:
                   "pin-window" (default /policy)
   PIN_STATE_DIR   writable, proxy-only directory for pins.json, vault.json (default /state)
   CREDENTIAL_VAULT  "1": token endpoint responses hand the client placeholders, the real
-                  tokens stay in $PIN_STATE_DIR/vault.json (vault.py); default "0"
+                  tokens stay in $PIN_STATE_DIR/vault.json (vault.py); default "1"
   SECRETS_DIR     read-only, proxy-only directory of host-written secrets (default /secrets)
   APPROVE_HOLD_SECONDS  how long a held request waits for approval (default 30, 1..120;
                   invalid = default). See approve.py and the Hold addon below.

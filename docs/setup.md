@@ -126,8 +126,9 @@ Close the window with `sandbox login close` on the host before starting work.
 If the proxy returns 403 "credential not pinned", open a new window, use the
 agent once, then close the window. See [credential pinning](security.md#credential-pinning-your-accounts-only).
 
-With the [credential vault](security.md#credential-vault-and-secrets) on
-(`SANDBOX_CREDENTIAL_VAULT=1 sandbox up`), the volumes hold placeholders instead of tokens.
+The [credential vault](security.md#credential-vault-and-secrets) is enabled by default.
+New logins store placeholders in the volumes. Existing logins switch on their next refresh.
+To opt out of new placeholders, set `SANDBOX_CREDENTIAL_VAULT=0` for each `sandbox up`.
 If a placeholder stops working (vault cleared, or unused for 60 days), log in again as above.
 
 ## Verifying the setup

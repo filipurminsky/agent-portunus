@@ -313,7 +313,7 @@ mode, a model reply, a commit). With the vault on, the sandbox only ever holds p
 the proxy adds the real credential on the way out.
 
 ```sh
-SANDBOX_CREDENTIAL_VAULT=1 sandbox up proxy   # set it on every `sandbox up` (e.g. in your shell profile)
+sandbox up proxy                              # apply the default vault setting
 sandbox pins                                  # pins, then vault entries (hash, family, host, last use)
 
 printf '%s' "$TOKEN" | sandbox secret set GH api.github.com   # or type it: read without echo
@@ -321,7 +321,7 @@ sandbox secret list                           # names, placeholders and hosts, n
 sandbox secret rm GH
 ```
 
-**Vault (Claude Code and Codex logins), off by default for now.** When a token endpoint
+**Vault (Claude Code and Codex logins), on by default.** When a token endpoint
 (Claude's or Codex's OAuth token URL, the Console API-key endpoint) answers, the proxy pins the
 tokens as before, stores them in `state/vault.json` (0600, proxy-only) and rewrites the JSON
 so the client gets placeholders, every other field unchanged. A placeholder looks like the
@@ -343,7 +343,7 @@ The swapped-in token still has to be pinned, so the login rules above are unchan
 response the proxy can't parse and rewrite is refused with a 502, and token responses are never
 streamed, so a real token can't slip through. Existing logins migrate on their next refresh:
 the client sends its real refresh token (pinned), and gets placeholders back. Placeholders
-unused for 60 days expire (log in again). Turning the vault off stops new placeholders; the ones
+unused for 60 days expire (log in again). Setting `SANDBOX_CREDENTIAL_VAULT=0` for each `sandbox up` stops new placeholders; the ones
 already issued keep working. `sandbox pins clear` empties the vault too. Any value other than
 `0`/`1` (or `on`/`off`, `true`/`false`) means off, with a `vault` warning record in the log.
 

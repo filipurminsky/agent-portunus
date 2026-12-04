@@ -27,9 +27,9 @@ services:
       POLICY_DIR: /policy   # mode (log|strict, switched live by `sandbox mode`) + strict.policy
       PIN_STATE_DIR: /state # pins.json: hashes of pinned AI credentials (`sandbox login`)
       # 1: Claude / Codex logins hand the sandbox placeholders; the real tokens stay in
-      # /state/vault.json (proxy/vault.py). 0 (default) or invalid: off, with no new
+      # /state/vault.json (proxy/vault.py). 0 or invalid: off, with no new
       # placeholders (the ones already issued are still swapped back).
-      CREDENTIAL_VAULT: "${SANDBOX_CREDENTIAL_VAULT:-0}"
+      CREDENTIAL_VAULT: "${SANDBOX_CREDENTIAL_VAULT:-1}"
       SECRETS_DIR: /secrets # `sandbox secret set`: values substituted for portunus-secret-NAME
     volumes:
       - ./ca:/home/mitmproxy/.mitmproxy

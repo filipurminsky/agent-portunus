@@ -69,12 +69,11 @@ def family(host: str) -> str | None:
 
 
 def parse_switch(value: str | None) -> tuple[bool, str | None]:
-    """CREDENTIAL_VAULT: "1"/"on"/"true" = on; unset, "", "0"/"off"/"false" = off. Anything
-    else is off with a warning (off is the behaviour without a vault, never a wider one)."""
+    """Enable by default. An unrecognized value disables issuance with a warning."""
     v = (value or "").strip().lower()
-    if v in ("1", "on", "true", "yes"):
+    if v in ("", "1", "on", "true", "yes"):
         return True, None
-    if v in ("", "0", "off", "false", "no"):
+    if v in ("0", "off", "false", "no"):
         return False, None
     return False, f"CREDENTIAL_VAULT={value!r} is not 0/1: credential vault off"
 

@@ -178,8 +178,8 @@ explicitly asked for it.
     atomic writes, corrupt = empty, entries unused for `TTL_DAYS` dropped). A response that
     can't be parsed and rewritten, or where a token would survive (e.g. inside another
     string), is replaced by a 502: a real token never reaches the client in vault mode. Token
-    endpoint responses are never streamed (`responseheaders`). Off (the default, and any
-    invalid value, with a warning record) means no new placeholders; existing ones are still
+    endpoint responses are never streamed (`responseheaders`). The vault is enabled by default. An explicit off setting or an
+    invalid value (logged with a warning) stops new placeholders; existing ones are still
     swapped back. Host secrets live in `secrets/NAME` (0700 dir, 0600 files, written atomically
     by `sandbox secret`), mounted read-only into the proxy only (and read-only in `vm_mounts`).
     Substitution (`_substitute`, first thing in `request` after the mode endpoint) happens only

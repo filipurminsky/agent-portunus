@@ -136,7 +136,7 @@ class VaultStoreTests(unittest.TestCase):
         self.assertEqual(len(V.Vault(self.path)), 0)
 
     def test_switch(self):
-        for v, on in (("1", True), ("on", True), ("0", False), ("", False), (None, False)):
+        for v, on in (("1", True), ("on", True), ("0", False), ("", True), (None, True)):
             self.assertEqual(V.parse_switch(v), (on, None))
         on, warn = V.parse_switch("maybe")
         self.assertFalse(on)

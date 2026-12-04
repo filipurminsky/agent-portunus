@@ -48,7 +48,7 @@ The model doesn't have to be malicious for that to go wrong:
   credentials pass the pinning check. Strict mode also blocks provider features that
   could fetch arbitrary URLs for the agent. Log mode records these violations as
   `would-deny`.
-- **Credentials stay outside (opt-in).** With `SANDBOX_CREDENTIAL_VAULT=1` the sandbox gets
+- **Credentials stay outside by default.** The sandbox gets
   placeholders for its Claude and Codex logins and the proxy adds the real tokens on the way
   out; `sandbox secret set` does the same for an API key or token for other hosts.
 - **Requests are audited.** The default JSONL log records request metadata and policy
@@ -183,9 +183,8 @@ Existing users: the old `~/sandbox` is not migrated or deleted automatically. Se
 
 ## What the sandbox can access
 
-- The agent can read and modify the entire mounted workspace. By default it can also
-  read its stored Claude and Codex tokens. With the vault enabled, new logins receive
-  placeholders. Existing logins switch to placeholders on their next token refresh.
+- The agent can read and modify the entire mounted workspace. With the default credential vault,
+  new Claude and Codex logins receive placeholders. Existing logins switch to placeholders on their next token refresh.
   Keep unrelated projects and accounts in separate instances.
 - Approved model APIs can receive source code in strict mode. Switching to
   `log` mode permits requests to any public destination.

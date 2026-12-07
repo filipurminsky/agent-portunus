@@ -32,7 +32,7 @@ jobs:
           sh -n sandbox/entrypoint.sh
           sh -n sandbox/sync-dotfiles
       - name: shellcheck
-        run: shellcheck -S warning bin/sandbox bin/selftest.sh sandbox/entrypoint.sh sandbox/sync-dotfiles sandbox/push-help
+        run: shellcheck -S warning bin/sandbox bin/selftest.sh sandbox/entrypoint.sh sandbox/sync-dotfiles sandbox/push-help sandbox/yazi-tmux-popup
       - name: Shipped policy is valid
         run: python3 -I proxy/policy.py --check policy/strict.policy
       - name: Proxy image pin matches bin/sandbox

@@ -5,9 +5,9 @@
 # docs/agents/security-invariants.md ("Docker inside the sandbox").
 services:
   docker:
-    # docker:29.10.0-dind (index digest). To update:
+    # docker:29.10.1-dind (index digest). To update:
     #   docker buildx imagetools inspect docker:<VERSION>-dind   # the top-level "Digest"
-    image: docker:29.10.0-dind@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c
+    image: docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679
     runtime: sysbox-runc
     hostname: docker
     # internal only, like the sandbox: no route out; image pulls go through the proxy (and

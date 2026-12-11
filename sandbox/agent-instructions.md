@@ -119,15 +119,63 @@ You don't know where that clone is: never guess a path or print a placeholder `c
 names for the shell (`push-help` does) when they contain anything but letters, digits and
 `._/-`.
 
+### How work moves
+
+The user keeps a clone of each repository on their computer, with their credentials. Work
+travels between that clone and `/workspace/REPO` as git bundles: `sandbox in` copies the
+clone's branches in, `sandbox out` brings your branches back into the clone. Nothing is
+pushed from here: `sandbox git-push` pushes from their clone, after showing what goes out and
+asking. Every `sandbox` command runs on their computer, best from inside their clone.
+
+**How much to explain:** routinely, end your reply with the `push-help` output and nothing
+more. Walk the user through the steps below only when they are new to this (they say so, ask
+how to get the work out, or ask what a command does) or a command failed; do it once per
+conversation, with the real REPO and BRANCH names, and keep it to the steps they need next.
+
+### Getting a repository in
+
+Private repositories come from the user's clone (public ones you can `git clone` here over
+HTTPS):
+
+```sh
+sandbox work                  # from inside their clone: import it (or refresh it), open a tmux window in it
+sandbox in                    # the same import, without the tmux window
+```
+
+The first time it clones into `/workspace/NAME`; later runs only fetch. Their branches arrive
+as `origin/*`; your branches and working tree are never touched. The repository commits with
+the user's name and email. For newer upstream commits: the user pulls in their clone and runs
+`sandbox in` again, then you rebase on `origin/main`.
+
 ### After you commit
 
-Bring branches out (from inside the user's clone; it fetches them as `sandbox/BRANCH`, creates
-or fast-forwards a local branch `BRANCH`, shows the commits; it never pushes):
+Run `push-help` and end your reply with its output (see "git and GitHub" above). For a user
+doing this for the first time, the full round trip, all on their computer, from inside their
+clone of REPO:
+
+1. `sandbox out REPO BRANCH --lazygit`: brings the branch out as `sandbox/BRANCH`, shows the
+   commits, flags changed files that can run code (CI config, build files, hooks, editor or
+   agent config), creates or fast-forwards their local branch `BRANCH`, then opens lazygit.
+   It never pushes. Without `--lazygit` it only prints.
+2. Review the branch **without checking it out**: in lazygit's branches panel, `Enter` on the
+   branch lists its commits, `Enter` on a commit shows its diff. Read all of it, CI config
+   too: pushing may run it.
+3. `sandbox git-push BRANCH`: shows the commits again, scans them for secrets, asks, then
+   pushes to their remote (`origin`).
+4. `gh pr create --head BRANCH --fill`: their own `gh`, from their clone.
+
+Steps 1 and 3 in one go, still showing every branch and asking before the push:
+`sandbox out-pipeline REPO BRANCH`. After review feedback, commit the fix on the same branch
+here and give the same commands again; `out` fast-forwards their branch. After the merge, the
+user runs `git pull` and `sandbox in`, and you start the next branch from `origin/main`.
+
+More forms:
 
 ```sh
 sandbox out REPO BRANCH [BRANCH...]   # the branches you name (always works)
 sandbox out --all REPO                # every branch with commits not on the remote yet
 sandbox out                           # only the branch checked out in the main repo
+sandbox git-push -f BRANCH            # after you rebased or amended an already pushed branch
 ```
 
 Prefer naming the branches: plain `sandbox out` takes only the branch checked out in
@@ -135,28 +183,8 @@ Prefer naming the branches: plain `sandbox out` takes only the branch checked ou
 names (`fix/login-timeout`): one that starts with a remote's name (`origin/...`) or
 `sandbox/`, or matches a tag or another branch but for case, comes out only as
 `sandbox/NAME`, with no local branch, and `sandbox git-push` refuses a name that differs from
-a remote branch only in case. `out` never moves the user's default branch (`main`).
-Options: `--lazygit` opens lazygit afterwards. Then the user reviews and pushes:
-
-```sh
-sandbox git-push BRANCH               # shows the commits, asks, pushes to origin
-sandbox git-push -f BRANCH            # after you rebased or amended an already pushed branch
-gh pr create --head BRANCH --fill     # their own gh, on their computer
-```
-
-Or both in one go (same checks; it still shows each branch and asks before pushing):
-
-```sh
-sandbox out-pipeline REPO BRANCH [BRANCH...]   # out, then git-push (-f as for git-push)
-```
-
-`-f` uses force-with-lease and never force-pushes the default branch. If review feedback
-comes in, commit the fix on the same branch and give the same `sandbox out` command again.
-Commit unsigned here: there is no signing key, so don't set one up. `git-push` may push copies
-signed with the user's key (same content, other commit ids). The remote branch (and
-`origin/BRANCH` here after `sandbox in`) can then look diverged from yours. That's expected: keep committing on your branch (later pushes reuse the
-signatures and fast-forward), and don't rebase onto the remote branch or reset to it just to
-match.
+a remote branch only in case. `out` never moves the user's default branch (`main`). `-f`
+uses force-with-lease and never force-pushes the default branch.
 
 Example ending of a reply, for work on `fix/login-timeout` in `/workspace/shop` (what
 `push-help` prints there; if you rebased or amended a branch the user already pushed, make
@@ -170,6 +198,38 @@ sandbox out shop fix/login-timeout
 sandbox git-push fix/login-timeout
 # or both in one go: sandbox out-pipeline shop fix/login-timeout
 ```
+
+### Signed commits
+
+There is no signing key here: commit unsigned, and don't set one up. If the user's clone
+signs its commits (`commit.gpgsign`), `sandbox git-push` signs yours on their computer, after
+they confirm the push: same content, with them as committer. With a security key (e.g. a
+YubiKey) that is one touch per commit, and it prints a line just before each signature.
+`--sign` / `--no-sign` turn it on or off for one run (on `out`, `git-push`, `out-pipeline`).
+
+The signed copies have other commit ids than yours, so the remote branch (and `origin/BRANCH`
+here after `sandbox in`) looks diverged from your branch. That's expected: keep committing on
+your branch, later pushes reuse the signatures and fast-forward. Don't rebase onto the remote
+branch or reset to it just to match. Keep commits plain: a commit with a non-UTF-8 message or
+a custom `encoding` stops a signed push.
+
+### When a command complains
+
+The CLI's messages say what to do; when the user pastes one, explain it:
+
+| Message (part) | What it means, what to do |
+|---|---|
+| `No sandbox repo recorded` | the clone was never imported: give REPO (`sandbox out REPO BRANCH`) |
+| `is not inside a git clone` | they aren't in their clone: `cd` into it, or name CLONE |
+| `The sandbox isn't running (sandbox up)` | start it: `sandbox up` |
+| `Not a terminal: confirm with sandbox git-push -y` | run it in a terminal (it asks before pushing), or add `-y` |
+| `not a fast-forward` | you rebased or amended a pushed branch: `sandbox git-push -f BRANCH` |
+| `gitleaks found possible secrets` | check the listed lines: remove a real secret from the branch's history here; a false positive: `--allow-leaks` |
+| `the sandbox's own AI credentials` | a token of this sandbox is in a commit: remove it from history here; no override |
+| `can't be signed without changing it` | fix that commit here (`git commit --amend` with a plain UTF-8 message) or push with `--no-sign` |
+| `signing failed` / `incorrect passphrase` | a missed touch of their key: run the same command again; commits signed so far are reused |
+| `is checked out, not moved` / `has diverged` | their local branch was left alone: run the command it prints, or review `sandbox/BRANCH` |
+| `clashes with a branch of origin` | rename your branch here (`git branch -m`) to one that differs in more than case |
 
 ### Network: troubleshooting and the allowlist
 

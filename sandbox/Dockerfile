@@ -1,24 +1,6 @@
-# yazi, built from source at the same commit as the host's (Homebrew `yazi --HEAD`, see
-# `brew info yazi`): the host's config and plugins use yazi's unreleased plugin API
-# (File.stat, ...), which the v26.9.1 release binary lacks. Pinned: Rust image digest
-# (>= the commit's rust-version), commit, sha256 of GitHub's source tarball; crates via
-# Cargo.lock (--locked). To update: new commit SHA, then
-#   curl -fsSL https://github.com/sxyazi/yazi/archive/<SHA>.tar.gz | shasum -a 256
-#   docker buildx imagetools inspect rust:<VER>-bookworm   # the top-level "Digest"
-FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS yazi
-ARG YAZI_COMMIT=40a91421893bfd1ae02ef7a55afd41f886558d8c
-ARG YAZI_SRC_SHA256=f98e84d6d79523dfecdd0a2eebaad7f66b4f4332f12b57605311c9c98b11275d
-RUN set -eu; \
-    curl -fsSL -o /tmp/yazi.tar.gz "https://github.com/sxyazi/yazi/archive/${YAZI_COMMIT}.tar.gz"; \
-    echo "${YAZI_SRC_SHA256}  /tmp/yazi.tar.gz" | sha256sum -c -; \
-    mkdir /src; tar -xzf /tmp/yazi.tar.gz -C /src --strip-components=1; \
-    cd /src; cargo build --release --locked -p yazi-fm -p yazi-cli; \
-    install -m 755 target/release/yazi target/release/ya /usr/local/bin/; \
-    yazi --version
-
-# Base pinned by multi-arch index digest (ubuntu:24.04 as of 2026-11-27). To update:
+# Base pinned by multi-arch index digest (ubuntu:24.04 as of 2026-12-10). To update:
 #   docker buildx imagetools inspect ubuntu:24.04   # copy the top-level "Digest"
-FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 ARG TARGETARCH
 # Pinned build inputs. Upgrading is explicit: bump these (or pass --build-arg) and rebuild.
@@ -30,32 +12,35 @@ ARG TARGETARCH
 #           curl -fsSL https://github.com/nvm-sh/nvm/archive/refs/tags/<TAG>.tar.gz | shasum -a 256
 #   rustup: curl -fsSL https://static.rust-lang.org/rustup/release-stable.toml (version);
 #           sha256 = https://static.rust-lang.org/rustup/archive/<VER>/<TARGET>/rustup-init.sha256
-#   lazygit, delta, glow, ouch, uv, ripgrep, zoxide: sha256 = the "digest" of each release asset
+#   lazygit, delta, glow, ouch, uv, ripgrep, zoxide, yazi: sha256 = the "digest" of each release asset
 #           (gh release view <tag> -R <repo> --json assets); versions match the host's where possible
-ARG NODE_VERSION=22.23.5-1nodesource1
+ARG NODE_VERSION=22.24.0-1nodesource1
 # NodeSource repo signing key ("NSolid <nsolid-gpg@nodesource.com>"), per nodesource/distributions
 ARG NODESOURCE_FINGERPRINT=6F71F525282841EEDAF851B42F59B5F99B1BE0B4
-ARG NVIM_VERSION=v0.12.7
-ARG NVIM_SHA256_AMD64=bb488a65a18b75c4bf35f128ac91b962eab845ba0e89685f33609b70f6090a12
-ARG NVIM_SHA256_ARM64=30a7b798b35426f6d3197c6b780f6f3860125c14f8cc12d10df1d43e60aee4eb
+ARG NVIM_VERSION=v0.13.0
+ARG NVIM_SHA256_AMD64=c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0
+ARG NVIM_SHA256_ARM64=2b7008f7f7dbf794b5d9e9a21422d629b4e46df98954b67eca1e0700c21f98b8
 ARG LAZYGIT_VERSION=0.67.0
 ARG LAZYGIT_SHA256_AMD64=0347b058ceccd067f412e6db1a40217a4161fca53663183ffe34d0ac429a3f87
 ARG LAZYGIT_SHA256_ARM64=9d526b51c288110f5bf5d799075ba877705d350ca19537d2b8d8a7c8e5c2b1db
-ARG DELTA_VERSION=0.22.0
-ARG DELTA_SHA256_AMD64=10d20fd7b7e0350e7996ff191a68bfd52093a2361c72b08f6fa10b31dd6782ce
-ARG DELTA_SHA256_ARM64=9f462d3ffb74d188964f2f0c408619f1d63f60425f87f3dce83bab0db1c71313
-ARG GLOW_VERSION=3.0.0
-ARG GLOW_SHA256_AMD64=13e05e4b2acc18d2aee44291aefe6325b077ec321b631a0cfa780e8e3bc33f78
-ARG GLOW_SHA256_ARM64=810c39f4691feb75e675a5f5f54b9fa091354e7599d9cf9c9fc9b97e47a99759
+ARG DELTA_VERSION=0.23.0
+ARG DELTA_SHA256_AMD64=eca9c305f0164bc51413f68aa0722c5bf9d879881fe006a65464ff4325519f26
+ARG DELTA_SHA256_ARM64=372f3247b8a53201f254a914afebf168e56428d2bb4a2066c6cdf917c6a2ba21
+ARG GLOW_VERSION=3.1.0
+ARG GLOW_SHA256_AMD64=cd7d25a9dda31e658b543b22628838f84fb4752d531ddbef882c3ef8133096d7
+ARG GLOW_SHA256_ARM64=909b02376eafd60480e19b2549aded0ee7e5533c438aa0bdabafcb144bc16991
 ARG OUCH_VERSION=0.8.3
 ARG OUCH_SHA256_AMD64=f0664cbb3bf8c5c781637da2c8bb86b4561a8709f7e10ddb1188150e68e619a7
 ARG OUCH_SHA256_ARM64=d3f856069f264a9f43128cd90491666a3344f1743f68a3f56ac8735072697a6f
 ARG RIPGREP_VERSION=16.0.0
 ARG RIPGREP_SHA256_AMD64=165451eaf35f977c0bd6cff1fb93e4fcce0ebd87e90a4b5e976507baf50f4a03
 ARG RIPGREP_SHA256_ARM64=0b0bddcfaf42be1f3c56bf929d70defd1a2d96f2577aecbd7029a3734ddb4740
-ARG ZOXIDE_VERSION=0.10.0
-ARG ZOXIDE_SHA256_AMD64=2d93385b99f3e82cf2701609a1bffcad863fbeb75aa3fe7eb6be4d29be68b1ae
-ARG ZOXIDE_SHA256_ARM64=f1f16c5d6298d63dee467eedea1cdcd8490e43e493bea43acd416dc9033ef641
+ARG ZOXIDE_VERSION=0.11.0
+ARG ZOXIDE_SHA256_AMD64=566b8401ac2bf1bb8e3c7f823fc7061624b86ad330862ba99bcebd478dce19b0
+ARG ZOXIDE_SHA256_ARM64=e45793bd38b9ef8aedfda080180a8e34a34ff09a66b0c01f4c610d7ef0ee1bf5
+ARG YAZI_VERSION=26.9.1
+ARG YAZI_SHA256_AMD64=a02fe91d3304294048c681f010f1100856872a4e98ecf6927328e888d40a6ad2
+ARG YAZI_SHA256_ARM64=02807f08d6b589b65b7516a4e259d83f5995d7a23bb12b3a155141385b370b3a
 ARG NVM_VERSION=v0.41.0
 ARG NVM_SHA256=532560c9ecc6ef484279fcc1c600e9346537bc7913b891ffd0ec0caca5072694
 ARG UV_VERSION=0.13.13
@@ -65,7 +50,7 @@ ARG RUSTUP_VERSION=1.29.3
 ARG RUSTUP_SHA256_AMD64=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 ARG RUSTUP_SHA256_ARM64=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
 ARG CLAUDE_CODE_VERSION=2.1.337
-ARG CODEX_VERSION=0.174.0
+ARG CODEX_VERSION=0.175.0
 ARG USER_UID=1000
 ARG USER_GID=1000
 ARG GIT_NAME="Sandbox Agent"
@@ -120,7 +105,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       mediainfo 7zip poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# lazygit, delta, glow, ouch, uv (+ uvx), ripgrep, zoxide: release binaries, sha256-verified
+# lazygit, delta, glow, ouch, uv (+ uvx), ripgrep, zoxide, yazi (+ ya): release binaries, sha256-verified
 # before extraction.
 # uv installs Pythons (`uv python install`) to ~/.local/share/uv and tools to ~/.local/bin.
 RUN set -eu; \
@@ -159,19 +144,18 @@ RUN set -eu; \
       "$(pick "$RIPGREP_SHA256_AMD64" "$RIPGREP_SHA256_ARM64")" rg; \
     fetch "$gh/ajeetdsouza/zoxide/releases/download/v${ZOXIDE_VERSION}/zoxide-${ZOXIDE_VERSION}-${R}-unknown-linux-musl.tar.gz" \
       "$(pick "$ZOXIDE_SHA256_AMD64" "$ZOXIDE_SHA256_ARM64")" zoxide; \
-    for b in lazygit delta glow ouch uv uvx rg zoxide; do "$b" --version >/dev/null; done; \
+    fetch "$gh/sxyazi/yazi/releases/download/v${YAZI_VERSION}/yazi-${R}-unknown-linux-gnu.zip" \
+      "$(pick "$YAZI_SHA256_AMD64" "$YAZI_SHA256_ARM64")" yazi ya; \
+    for b in lazygit delta glow ouch uv uvx rg zoxide yazi ya; do "$b" --version >/dev/null; done; \
     [ "$(uv --version | cut -d' ' -f2)" = "${UV_VERSION}" ]
-
-COPY --from=yazi /usr/local/bin/yazi /usr/local/bin/ya /usr/local/bin/
-RUN yazi --version && ya --version
 
 # Docker CLI + compose/buildx plugins (static binaries) for the Sysbox Docker daemon of
 # docker-compose.dind.yml. No daemon and no socket here; without that service it can't
 # connect to anything. Image pinned by index digest; to update:
 #   docker buildx imagetools inspect docker:<VERSION>-cli   # the top-level "Digest"
-COPY --from=docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25 \
+COPY --from=docker:29.10.1-cli@sha256:960ff7847fdf81be967b26b92fb38d89a2c887452d9c4e235e82b39737183967 \
      /usr/local/bin/docker /usr/local/bin/docker
-COPY --from=docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25 \
+COPY --from=docker:29.10.1-cli@sha256:960ff7847fdf81be967b26b92fb38d89a2c887452d9c4e235e82b39737183967 \
      /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 RUN docker --version && docker compose version
 

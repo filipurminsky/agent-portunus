@@ -153,7 +153,12 @@ explicitly asked for it.
     ancestor of it, or the checkout root (a VM escape could rewrite `bin/sandbox`, which the
     host runs). `autoActivate: false` (don't take over the user's Docker context),
     `portForwarder: none`, no SSH agent forwarding. A new bind mount in compose needs a
-    matching `vm_mounts` entry, or it fails on Colima.
+    matching `vm_mounts` entry, or it fails on Colima. The mount checks (`sandbox vm`,
+    `sandbox up`, selftest) ignore one VM mount: the read-only anchor Sysbox makes
+    (`/var/lib/sysbox/ro-anchors/<id>/...`) for the `docker` service's
+    `./ca/mitmproxy-ca-cert.pem` bind, and only if it is read-only and comes from the `ca/`
+    share. Don't widen that to other anchors. A new read-only file bind into the `docker`
+    service makes a new anchor, which `vm_actual_mounts` must allow by name.
 15. **Hold-and-approve** (`approve.py`, audit.py `Hold`): a refusal may be *held* only while
     the host-written `policy/approve-window` is open (`sandbox approve`; one epoch second;
     missing, malformed, past or more than `WINDOW_MAX` ahead = closed; read on every check,

@@ -2220,9 +2220,24 @@ EOF
 vm_running() { colima status --profile "$VM_PROFILE" >/dev/null 2>&1; }
 
 # What the VM actually mounts from the Mac: "PATH<TAB>w|ro" per line, sorted.
+# One kind of mount is left out: the read-only anchor Sysbox makes inside the VM for the
+# docker service's ./ca/mitmproxy-ca-cert.pem bind mount
+# (/var/lib/sysbox/ro-anchors/<id>/<name>). It is a bind of that one file from the ca/ share,
+# so it exposes nothing new. Only that exact anchor is dropped: read-only, same share
+# (virtiofs tag) as $ROOT/ca, that file. Any other anchor or mount is listed and fails the check.
 vm_actual_mounts() {
-  colima ssh --profile "$VM_PROFILE" -- findmnt -rn -t virtiofs -o TARGET,OPTIONS </dev/null \
-    | awk '{ m = ($2 ~ /(^|,)rw(,|$)/) ? "w" : "ro"; gsub(/\\x20/, " ", $1); print $1 "\t" m }' | sort
+  colima ssh --profile "$VM_PROFILE" -- findmnt -rn -t virtiofs -o TARGET,SOURCE,FSROOT,OPTIONS </dev/null \
+    | awk -v ca="$ROOT/ca" '
+        { t = $1; gsub(/\\x20/, " ", t); src = $2; sub(/\[.*/, "", src)
+          m = ($4 ~ /(^|,)rw(,|$)/) ? "w" : "ro"
+          if (t ~ /^\/var\/lib\/sysbox\/ro-anchors\/[0-9a-f]+\/[^\/]+$/) {
+            n++; at[n] = t; as[n] = src; ar[n] = $3; am[n] = m; next
+          }
+          if (t == ca) catag = src
+          print t "\t" m }
+        END { for (i = 1; i <= n; i++)
+                if (!(am[i] == "ro" && ar[i] == "/mitmproxy-ca-cert.pem" && catag != "" && as[i] == catag))
+                  print at[i] "\t" am[i] }' | sort
 }
 
 vm_check_mounts() {

@@ -78,21 +78,24 @@ _sandbox() {
       else _files -/; fi ;;
     out)
       args=(${args:#-l}); args=(${args:#--lazygit}); args=(${args:#-a}); args=(${args:#--all})
+      args=(${args:#--sign}); args=(${args:#--no-sign})
       if (( $#args == 0 )); then
-        _alternative 'opts:option:(--all --lazygit)' 'repos:sandbox repo:_sandbox_repos' 'clones:host clone:_files -/'
+        _alternative 'opts:option:(--all --lazygit --sign --no-sign)' 'repos:sandbox repo:_sandbox_repos' 'clones:host clone:_files -/'
       elif (( $#args == 1 )) && ! _sandbox_is_clone $args[1]; then _files -/
       else _message 'ref'; fi ;;
     out-pipeline)
       args=(${args:#-a}); args=(${args:#--all}); args=(${args:#-y}); args=(${args:#--yes})
       args=(${args:#-f}); args=(${args:#--force}); args=(${args:#--allow-leaks})
+      args=(${args:#--sign}); args=(${args:#--no-sign})
       if (( $#args == 0 )); then
-        _alternative 'opts:option:(--all -y -f --allow-leaks)' 'repos:sandbox repo:_sandbox_repos' 'clones:host clone:_files -/'
+        _alternative 'opts:option:(--all -y -f --allow-leaks --sign --no-sign)' 'repos:sandbox repo:_sandbox_repos' 'clones:host clone:_files -/'
       elif (( $#args == 1 )) && ! _sandbox_is_clone $args[1]; then _files -/
       else _message 'branch'; fi ;;
     git-push)
       args=(${args:#-y}); args=(${args:#--yes}); args=(${args:#-f}); args=(${args:#--force})
+      args=(${args:#--allow-leaks}); args=(${args:#--sign}); args=(${args:#--no-sign})
       if (( $#args == 0 )); then
-        _alternative 'opts:option:(-y -f)' 'branches:imported branch:_sandbox_imported' 'clones:host clone:_files -/'
+        _alternative 'opts:option:(-y -f --allow-leaks --sign --no-sign)' 'branches:imported branch:_sandbox_imported' 'clones:host clone:_files -/'
       elif _sandbox_is_clone $args[1]; then _sandbox_imported ${~args[1]}
       else _sandbox_imported; fi ;;
     export|check) (( CURRENT == 3 )) && _sandbox_repos ;;

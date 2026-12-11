@@ -618,6 +618,9 @@ st_repos_run() {
   fi
 
   st_hgit clone -q "$src" "$dst" >/dev/null 2>&1 || { st_bad "repos: host target clone created"; return 1; }
+  # git-push signs when the clone has commit.gpgsign (the user's global config may set it):
+  # off here, so no test reaches the user's key; st_repos_sign signs with a test key.
+  hgit -C "$dst" config commit.gpgsign false
   if out=$("$ROOT/bin/sandbox" out "$name" "$dst" 2>&1); then st_ok "out: bundle fetched into the host clone"
   else st_bad "out: bundle fetched into the host clone" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
   st_is "out: sandbox/main in the host clone is the agent's commit" \
@@ -694,6 +697,7 @@ st_repos_run() {
     "$(st_agent "$name" 'git rev-parse refs/remotes/origin/main refs/heads/main' 2>&1 | tr '\n' ' ' || true)" "$h2 $ha "
 
   st_repos_refs "$name" "$t" "$h1" || true
+  st_repos_sign "$name" "$t" "$ha" || true
 
   if [[ -e "$mark" ]]; then st_bad "no planted hook or config ran on the host" "marker $mark exists"
   else st_ok "no planted hook or config ran on the host"; fi
@@ -841,6 +845,110 @@ EOF
   if [[ "$out" == *$'\033'* ]]; then st_bad "in: the agent's hook output reaches the terminal sanitized" "ESC in the output"
   elif [[ "$out" == *"]0;selftest"* ]]; then st_ok "in: the agent's hook output reaches the terminal sanitized"
   else st_note "in: the planted hook printed nothing, so sanitizing wasn't exercised"; fi
+}
+
+# Signatures made by st_repos_sign's test signer (dir K).
+st_signs() { wc -l < "$1/count" | tr -d ' '; }
+# "yes" if commits A and B of clone C have the same tree, author line and message, else "no".
+st_same() {
+  local x y
+  x=$(hgit -C "$1" cat-file commit "$2" | sed -n '1s/^tree //p; /^author /p; /^$/,$p') || x=a
+  y=$(hgit -C "$1" cat-file commit "$3" | sed -n '1s/^tree //p; /^author /p; /^$/,$p') || y=b
+  [[ "$x" == "$y" ]] && echo yes || echo no
+}
+
+# Signing on git-push (driven through out-pipeline). A throwaway SSH key and a
+# gpg.ssh.program that counts signatures are set in the host clone: never the user's key.
+# The agent commits unsigned branches on HA, a commit the remote has. Oracle: the remote's
+# commits (verified with the clone's allowed-signers file) and the number of signatures made.
+st_repos_sign() {
+  local name="$1" t="$2" dst="$2/dst" ha="$3" k="$2/sign" out r cfg n tx tf tp b
+  local g='g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c user.name=agent -c user.email=agent@sandbox.local -c commit.gpgsign=false "$@"; }'
+  command -v ssh-keygen >/dev/null || { st_note "signing: no ssh-keygen on the host, skipped"; return 0; }
+  { mkdir -p "$k" && ssh-keygen -q -t ed25519 -N '' -C selftest -f "$k/key" </dev/null; } >/dev/null 2>&1 \
+    || { st_bad "signing: test key created"; return 1; }
+  printf 'selftest-signer@sandbox.local namespaces="git" %s\n' "$(cat "$k/key.pub")" > "$k/allowed"
+  printf '%s\n' '#!/bin/sh' \
+    "case \" \$* \" in *\" -Y sign \"*) echo sign >> '$k/count'; [ ! -e '$k/fail' ] || exit 1 ;; esac" \
+    'exec ssh-keygen "$@"' > "$k/signer"
+  chmod +x "$k/signer"; : > "$k/count"
+  for cfg in "commit.gpgsign true" "gpg.format ssh" "user.signingkey $k/key" "gpg.ssh.program $k/signer" \
+             "gpg.ssh.allowedSignersFile $k/allowed" "user.name Selftest Signer" "user.email selftest-signer@sandbox.local"; do
+    hgit -C "$dst" config "${cfg%% *}" "${cfg#* }"
+  done
+
+  out=$(st_agent "$name" "set -eu; $g"'
+    for b in sign-x sign-fake sign-enc sign-fail sign-plain; do g branch -f "$b" "$1"; done
+    g switch -q -f sign-x; echo s1 >> f; g commit -q -a -m s1; echo s2 >> f; g commit -q -a -m s2
+    g switch -q -f sign-fail; echo sf >> f; g commit -q -a -m sf
+    g switch -q -f sign-plain; echo sp >> f; g commit -q -a -m sp
+    g switch -q -f sign-enc; printf "caf\351\n" >> f; g -c i18n.commitEncoding=ISO-8859-1 commit -q -a -m "$(printf "caf\351")"
+    g switch -q -f sign-fake; echo fk >> f; g commit -q -a -m fake
+    fk=$(g cat-file commit HEAD | awk "NR == 1, /^\$/ { if (/^\$/ && !d) { print \"gpgsig -----BEGIN SSH SIGNATURE-----\"; print \" AAAA\"; print \" -----END SSH SIGNATURE-----\"; d = 1 } } { print }" \
+         | g hash-object -t commit -w --stdin)
+    g update-ref refs/heads/sign-fake "$fk"
+    g switch -q -f main
+    for b in sign-x sign-fake sign-enc sign-fail sign-plain; do echo "tip $b $(g rev-parse "$b")"; done' "$ha" 2>&1 || true)
+  tx=$(awk '$1 == "tip" && $2 == "sign-x" {print $3}' <<<"$out")
+  tf=$(awk '$1 == "tip" && $2 == "sign-fake" {print $3}' <<<"$out")
+  tp=$(awk '$1 == "tip" && $2 == "sign-plain" {print $3}' <<<"$out")
+  if [[ $(grep -cE '^tip [a-z-]+ [0-9a-f]{40,64}$' <<<"$out") -ne 5 ]]; then
+    st_bad "signing: the agent commits unsigned branches" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; return 1
+  fi
+
+  st_cli_refuses "sign: out-pipeline stops at the question (no terminal, no -y)" "Not a terminal" \
+    out-pipeline "$name" "$dst" sign-x
+  st_is "sign: ...no signature made before the user confirms" "$(st_signs "$k")" 0
+  if out=$("$ROOT/bin/sandbox" out-pipeline -y "$name" "$dst" sign-x 2>&1 </dev/null); then st_ok "sign: out-pipeline -y signs and pushes"
+  else st_bad "sign: out-pipeline -y signs and pushes" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"; fi
+  r=$(hgit -C "$t/remote.git" rev-parse -q --verify refs/heads/sign-x || true)
+  st_is "sign: one signature per commit" "$(st_signs "$k")" 2
+  st_is "sign: the remote's commits verify with the test key" \
+    "$(hgit -C "$dst" verify-commit "$r" "$r~1" >/dev/null 2>&1 && echo yes || echo no)" yes
+  st_is "sign: same trees, authors and messages as the agent's commits, new ids" \
+    "$(st_same "$dst" "$r" "$tx") $(st_same "$dst" "$r~1" "$tx~1") $([[ "$r" != "$tx" ]] && echo new || echo same)" "yes yes new"
+  st_is "sign: the committer is the host clone's identity" \
+    "$(hgit -C "$dst" log -1 --format='%cn <%ce>' "$r" 2>/dev/null || true)" "Selftest Signer <selftest-signer@sandbox.local>"
+  st_is "sign: no refs/sandbox-signed/* left after the push" \
+    "$(hgit -C "$dst" for-each-ref refs/sandbox-signed | wc -l | tr -d ' ')" 0
+  st_is "sign: the local branch is moved to the signed commits" \
+    "$(hgit -C "$dst" rev-parse -q --verify refs/heads/sign-x || true)" "$r"
+
+  # Next round: the agent commits on its unsigned branch; the signed copies are reused.
+  st_agent "$name" "set -eu; $g; "'g switch -q -f sign-x; echo s3 >> f; g commit -q -a -m s3; g switch -q -f main' >/dev/null 2>&1 || true
+  out=$("$ROOT/bin/sandbox" out "$name" "$dst" sign-x 2>&1 </dev/null) \
+    || st_bad "sign: next round brought out" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"
+  b=$(hgit -C "$dst" rev-parse -q --verify refs/heads/sign-x || true)
+  st_is "sign: out puts the new commit, unsigned, on top of the signed ones (a fast-forward)" \
+    "$(hgit -C "$dst" rev-parse -q --verify "$b~1" || true) $(hgit -C "$dst" rev-parse -q --verify "$b^{tree}" || true) $(hgit -C "$dst" cat-file commit "$b" | grep -c '^gpgsig' || true)" \
+    "$r $(hgit -C "$dst" rev-parse -q --verify 'refs/remotes/sandbox/sign-x^{tree}' || true) 0"
+  out=$("$ROOT/bin/sandbox" git-push -y "$dst" sign-x 2>&1 </dev/null) \
+    || st_bad "sign: next round pushed" "$(tail -n 1 <<<"$out" | sanitize | cut -c 1-160)"
+  st_is "sign: the next round signs only the new commit and fast-forwards" \
+    "$(st_signs "$k") $(hgit -C "$t/remote.git" rev-parse -q --verify 'refs/heads/sign-x~1' || true)" "3 $r"
+  st_is "sign: ...and the local branch matches the remote again" \
+    "$(hgit -C "$dst" rev-parse -q --verify refs/heads/sign-x || true)" "$(hgit -C "$t/remote.git" rev-parse -q --verify refs/heads/sign-x || true)"
+
+  "$ROOT/bin/sandbox" out-pipeline -y "$name" "$dst" sign-fake >/dev/null 2>&1 </dev/null || true
+  r=$(hgit -C "$t/remote.git" rev-parse -q --verify refs/heads/sign-fake || true)
+  st_is "sign: a commit carrying an agent-made signature is signed anew" \
+    "$([[ -n "$r" && "$r" != "$tf" ]] && hgit -C "$dst" verify-commit "$r" >/dev/null 2>&1 && echo yes || echo no)" yes
+
+  st_cli_refuses "sign: refuses a commit it can't sign unchanged (encoding header)" \
+    "can't be signed without changing it" out-pipeline -y "$name" "$dst" sign-enc
+  touch "$k/fail"
+  st_cli_refuses "sign: a failed signature stops the push" "signing failed" out-pipeline -y "$name" "$dst" sign-fail
+  rm -f "$k/fail"
+  st_is "sign: nothing pushed for either" \
+    "$(hgit -C "$t/remote.git" for-each-ref refs/heads/sign-enc refs/heads/sign-fail | wc -l | tr -d ' ')" 0
+
+  n=$(st_signs "$k")
+  "$ROOT/bin/sandbox" out-pipeline -y --no-sign "$name" "$dst" sign-plain >/dev/null 2>&1 </dev/null || true
+  st_is "sign: --no-sign pushes the agent's commit as it is" \
+    "$(hgit -C "$t/remote.git" rev-parse -q --verify refs/heads/sign-plain || true) $(st_signs "$k")" "$tp $n"
+  st_is "sign: ...and the local branch is the agent's commit" \
+    "$(hgit -C "$dst" rev-parse -q --verify refs/heads/sign-plain || true)" "$tp"
+  hgit -C "$dst" config commit.gpgsign false
 }
 
 selftest() {

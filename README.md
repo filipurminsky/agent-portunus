@@ -174,6 +174,7 @@ cd ~/git/repo
 sandbox out --lazygit        # sandbox/feature + local branch feature, then opens lazygit
 sandbox out --all            # every sandbox branch with new commits (several branches)
 sandbox git-push feature     # scan the commits, review the preview, and confirm the push
+                             # (signs them with your key if your clone signs commits)
 sandbox out-pipeline         # out, then git-push in one go (still shows the commits, asks)
 ```
 

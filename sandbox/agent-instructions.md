@@ -152,6 +152,11 @@ sandbox out-pipeline REPO BRANCH [BRANCH...]   # out, then git-push (-f as for g
 
 `-f` uses force-with-lease and never force-pushes the default branch. If review feedback
 comes in, commit the fix on the same branch and give the same `sandbox out` command again.
+Commit unsigned here: there is no signing key, so don't set one up. `git-push` may push copies
+signed with the user's key (same content, other commit ids). The remote branch (and
+`origin/BRANCH` here after `sandbox in`) can then look diverged from yours. That's expected: keep committing on your branch (later pushes reuse the
+signatures and fast-forward), and don't rebase onto the remote branch or reset to it just to
+match.
 
 Example ending of a reply, for work on `fix/login-timeout` in `/workspace/shop` (what
 `push-help` prints there; if you rebased or amended a branch the user already pushed, make

@@ -102,6 +102,22 @@ explicitly asked for it.
    `--ignore-gitleaks-allow`: the scanned content must not be able to configure its scanner.
    `out` refuses, and `up` warns, if host git imports a bundle that fsck must refuse
    (`git_fsck_ok`, cached per git binary and version).
+   **Signing on push** (`sign_plan` / `sign_apply`; on with the clone's `commit.gpgsign`, or
+   `--sign`): host git only, in the host clone, with the user's own signer. No key or signing
+   agent enters the sandbox. Nothing is signed before the user confirms the push, so a refused
+   or declined push costs no signature. The preview and the scans run on the planned copies.
+   A signed copy must equal the reviewed commit except for parents, committer and the
+   signature: tree, author line, other headers and message are compared byte for byte. A
+   mismatch stops the push; it never falls back to pushing unsigned or changed content.
+   Signatures the agent made are never verified: no gpg or ssh-keygen runs on agent data, and
+   every commit not on the remote is signed anew. Only copies that carry a signature are
+   reused, matched by their content without it, and only from the remote's tracking refs and
+   `refs/sandbox-signed/*` (written only by `sign_apply`), never from `refs/remotes/sandbox/*`.
+   With signing, `out` points the local branch at the planned copies and `git-push` moves it to
+   the pushed signed tip. Beyond a fast-forward, `local_branch` may move B only *from* a commit
+   whose content the target carries (the planned tip, or `sandbox/B`), never from anything
+   else. The other guards are unchanged: never checked out, never the default branch,
+   `local_risk`.
 9. **Credential pinning:** requests to Anthropic/OpenAI hosts (`pins.PINNED_DOMAINS`) may
    carry only credentials whose SHA-256 is pinned (strict: 403, log: `would-deny`), so the
    agent can't use someone else's account to carry data out. Pins are learned only (a) while

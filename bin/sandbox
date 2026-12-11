@@ -1714,10 +1714,13 @@ import_bundle() {
 # made on the host, and create / fast-forward local branches. Nothing is pushed: the user
 # reviews and pushes from the clone. REPO and CLONE are optional (see usage()).
 repo_out() {
-  local usage="usage: sandbox out [--all] [--lazygit] [REPO] [CLONE] [REF...]"
-  local c rel lg="" all="" r b lb up base remote IFS
+  local usage="usage: sandbox out [--all] [--lazygit] [--sign|--no-sign] [REPO] [CLONE] [REF...]"
+  local c rel lg="" all="" sign="" signing="" r b lb up base remote pr IFS
   while [[ "${1:-}" == -* ]]; do
-    case "$1" in -l|--lazygit) lg=1 ;; -a|--all) all=1 ;; *) die "$usage" ;; esac
+    case "$1" in
+      -l|--lazygit) lg=1 ;; -a|--all) all=1 ;; --sign) sign=1 ;; --no-sign) sign=0 ;;
+      *) die "$usage" ;;
+    esac
     shift
   done
   if [[ $# -ge 2 ]] && is_clone "$2"; then host_clone "$2"; rel=$(sandbox_rel "$1") || exit 1; set -- "${@:3}"
@@ -1725,6 +1728,7 @@ repo_out() {
   elif [[ $# -ge 1 ]]; then cwd_clone; rel=$(sandbox_rel "$1") || exit 1; shift
   else cwd_clone; rel=""; fi
   c="$HOST_CLONE"
+  ! sign_enabled "$c" "$sign" || signing=1
   if [[ -z "$rel" ]]; then
     rel=$(recorded_repo "$c") || die "No sandbox repo recorded for $c (sandbox in records it).
 $usage"
@@ -1792,7 +1796,21 @@ $usage"
     hgit -C "$c" --no-pager diff --stat --no-ext-diff --no-textconv "$base...refs/remotes/sandbox/$b" 2>/dev/null \
       | sanitize || true
     risky_changes "$c" "$base" "refs/remotes/sandbox/$b"
-    local_branch "$c" "$b"
+    if [[ -n "$signing" ]]; then
+      # The local branch gets what git-push will sign: the signed copies already pushed, plus
+      # unsigned copies of the new commits (same content, sign_plan), so it stays a
+      # fast-forward of the remote's signed branch.
+      pr=$(hgit -C "$c" config --get "branch.$b.remote" || true)
+      case "$pr" in ""|.|sandbox) pr=origin ;; esac
+      if sign_plan "$c" "$pr" "$(hgit -C "$c" rev-parse "refs/remotes/sandbox/$b^{commit}")"; then
+        local_branch "$c" "$b" "$SIGN_TIP" "$(hgit -C "$c" rev-parse "refs/remotes/sandbox/$b^{commit}")"
+      else
+        printf '  sign:    %s\n' "$SIGN_ERR" | sanitize
+        local_branch "$c" "$b"
+      fi
+    else
+      local_branch "$c" "$b"
+    fi
     printf '  review:  git -C %q log -p --no-ext-diff %q..%q\n' "$c" "$base" "refs/remotes/sandbox/$b"
     printf '  push:    sandbox git-push %q %q   (to %s)\n' "$c" "$b" "$remote"
   done
@@ -1809,11 +1827,12 @@ $usage"
 # (fsck, size cap, name rules, risky changes, secrets scan) and the per-branch preview and
 # prompt stay as they are.
 out_pipeline() {
-  local usage="usage: sandbox out-pipeline [--all] [-y] [-f] [--allow-leaks] [REPO] [CLONE] [BRANCH...]"
+  local usage="usage: sandbox out-pipeline [--all] [-y] [-f] [--allow-leaks] [--sign|--no-sign] [REPO] [CLONE] [BRANCH...]"
   local out_flags=() push_flags=() b heads=()
   while [[ "${1:-}" == -* ]]; do
     case "$1" in
       -a|--all) out_flags+=(--all) ;;
+      --sign|--no-sign) out_flags+=("$1"); push_flags+=("$1") ;;
       -y|--yes|-f|--force|--allow-leaks) push_flags+=("$1") ;;
       *) die "$usage" ;;
     esac
@@ -1829,14 +1848,22 @@ out_pipeline() {
   git_push ${push_flags[@]+"${push_flags[@]}"} "$HOST_CLONE" "${heads[@]}"
 }
 
-# Point the local branch B of clone C at refs/remotes/sandbox/B, refs only: create it if
-# missing, fast-forward it if it is behind. Never a branch checked out in any worktree (that
-# would need a checkout, i.e. writing agent files with the clone's filters), never a rewind,
-# never the default branch (unreviewed agent commits on the user's main), never a name that
-# local_risk refuses.
+# Point the local branch B of clone C at TARGET (default refs/remotes/sandbox/B; with signing,
+# its planned or signed copy), refs only: create it if missing, fast-forward it if it is
+# behind. SAME...: commits B may also move from, whose content TARGET carries (the planned
+# copies out set, or sandbox/B, now pushed as signed copies). Never a branch checked out in
+# any worktree (that would need a checkout, i.e. writing agent files with the clone's filters),
+# never a rewind, never the default branch (unreviewed agent commits on the user's main), never
+# a name that local_risk refuses.
 local_branch() {
-  local c="$1" b="$2" new old why wt
-  new=$(hgit -C "$c" rev-parse -q --verify "refs/remotes/sandbox/$b^{commit}") || return 0
+  local c="$1" b="$2" new old why wt shown s same=""
+  shift 2
+  if [[ $# -gt 0 ]]; then
+    new=$(hgit -C "$c" rev-parse -q --verify "$1^{commit}") || return 0; shown=$new; shift
+  else
+    new=$(hgit -C "$c" rev-parse -q --verify "refs/remotes/sandbox/$b^{commit}") || return 0
+    shown="refs/remotes/sandbox/$b"
+  fi
   why=$(local_risk "$c" "$b")
   if [[ -n "$why" ]]; then
     printf '  local:   no local branch: %s. Review it as refs/remotes/sandbox/%s\n' "$why" "$b" | sanitize
@@ -1846,9 +1873,13 @@ local_branch() {
   # read as "not checked out". Without case, like local_risk.
   wt=$(hgit -C "$c" worktree list --porcelain | tr '[:upper:]' '[:lower:]')
   old=$(hgit -C "$c" rev-parse -q --verify "refs/heads/$b" || true)
+  for s in "$@"; do [[ -z "$old" || "$s" != "$old" ]] || same=1; done
   if grep -qxF "branch refs/heads/$(lower "$b")" <<<"$wt"; then
-    [[ "$old" == "$new" ]] || printf '  local:   %s is checked out, not moved. After review:  git -C %q merge --ff-only %q\n' \
-      "$b" "$c" "refs/remotes/sandbox/$b"
+    if [[ "$old" != "$new" && -n "$same" ]]; then
+      printf '  local:   %s is checked out, not moved. To match:  git -C %q reset --keep %q\n' "$b" "$c" "$shown"
+    elif [[ "$old" != "$new" ]]; then
+      printf '  local:   %s is checked out, not moved. After review:  git -C %q merge --ff-only %q\n' "$b" "$c" "$shown"
+    fi
     return 0
   fi
   if [[ "$old" == "$new" ]]; then
@@ -1856,30 +1887,215 @@ local_branch() {
   elif is_default_branch "$c" "$b"; then
     # `git fetch .` updates a branch that isn't checked out, fast-forward only.
     printf '  local:   %s is the default branch, not moved. After review:  git -C %q fetch . %q\n' \
-      "$b" "$c" "refs/remotes/sandbox/$b:refs/heads/$b"
+      "$b" "$c" "$shown:refs/heads/$b"
   elif [[ -z "$old" ]]; then
     if hgit -C "$c" update-ref -m "sandbox out" "refs/heads/$b" "$new" ""; then echo "  local:   created branch $b"
     else echo "  local:   could not create branch $b"; fi
-  elif hgit -C "$c" merge-base --is-ancestor "$old" "$new"; then
-    if hgit -C "$c" update-ref -m "sandbox out" "refs/heads/$b" "$new" "$old"; then echo "  local:   fast-forwarded $b"
+  elif [[ -n "$same" ]] || hgit -C "$c" merge-base --is-ancestor "$old" "$new"; then
+    if hgit -C "$c" update-ref -m "sandbox out" "refs/heads/$b" "$new" "$old"; then
+      if [[ -n "$same" ]]; then echo "  local:   moved $b to the signed commits"; else echo "  local:   fast-forwarded $b"; fi
     else echo "  local:   could not move branch $b"; fi
   else
-    echo "  local:   $b has diverged from refs/remotes/sandbox/$b, not moved"
+    echo "  local:   $b has diverged from $shown, not moved"
   fi
+}
+
+# Signing the agent's commits on the host (git-push; on with the clone's commit.gpgsign, or
+# --sign / --no-sign). The sandbox has no key, so its commits come out unsigned. git-push
+# pushes copies signed with the user's own key: the same tree, author and message (checked
+# byte for byte), parents mapped to their signed copies, committer = the clone's user.name /
+# user.email with the original committer date. Deterministic: a copy signed in an earlier
+# round (on the remote, or kept in refs/sandbox-signed/B after a failed push) is found by its
+# content and reused, so the next round pushes as a fast-forward and costs no new signature.
+# Every other commit not on the remote is signed anew, already signed or not: agent-made
+# signatures are never verified (no gpg / ssh-keygen on agent data). Host git only, in the
+# host clone. Maps are variables named by commit id (bash 3.2: no associative arrays):
+# _SP_<commit>: its planned or reused copy; _SS_<planned>: its signed copy; _SK_<id>: a signed
+# commit whose content without the signature has that id; _ST_<tree>: a tree being signed.
+SIG_HDRS='gpgsig|gpgsig-sha256'
+
+is_oid() { [[ "$1" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; }
+
+sign_reset() {
+  local v
+  local IFS=$' \t\n'   # callers may split on newlines only (repo_out)
+  for v in $(compgen -v _SP_ || true) $(compgen -v _SS_ || true) $(compgen -v _SK_ || true) $(compgen -v _ST_ || true); do
+    unset "$v"
+  done
+}
+
+# True if git-push signs in clone C: FLAG 1 (--sign) or 0 (--no-sign), else the clone's
+# commit.gpgsign as git resolves it there (includeIf too).
+sign_enabled() {
+  case "$2" in 1) return 0 ;; 0) return 1 ;; esac
+  [[ "$(hgit -C "$1" config --type=bool --get commit.gpgsign 2>/dev/null || true)" == true ]]
+}
+
+# Commit OID of clone C as P.h (its header lines) and P.b (its message, exact bytes). bash
+# reads a pipe one byte at a time, so cat gets exactly what follows the first empty line.
+commit_split() {
+  local l
+  hgit -C "$1" cat-file commit "$2" | {
+    : > "$3.h"
+    while IFS= read -r l && [[ -n "$l" ]]; do printf '%s\n' "$l" >> "$3.h"; done
+    cat > "$3.b"
+  }
+}
+
+# Header lines of FILE without the headers matching NAMES (an ERE alternation), continuation
+# lines included.
+hdr_drop() { awk -v re="^($2) " '/^ / { if (!skip) print; next } { skip = ($0 ~ re) } !skip' "$1"; }
+
+# A new commit in clone C from split commit S (commit_split): its tree, author and message,
+# committer SIGN_CN / SIGN_CE with its committer date, the PARENTs given. SIGN 1: signed
+# (commit-tree -S: the user's gpg.format, user.signingkey and signing program; plain
+# commit-tree never signs, commit.gpgsign or not). Prints the id. Returns 2 if S's author or
+# committer line can't be parsed.
+recommit() {
+  local c="$1" s="$2" sign="$3" tree="" an="" ae="" ad="" cd="" l p args=()
+  local re='^(author|committer) (.*) <([^<>]*)> ([0-9]+) ([-+][0-9]{4})$'
+  shift 3
+  while IFS= read -r l; do
+    case "$l" in
+      "tree "*) [[ -n "$tree" ]] || tree=${l#tree } ;;
+      "author "*|"committer "*)
+        [[ "$l" =~ $re ]] || return 2
+        if [[ "${BASH_REMATCH[1]}" == author ]]; then
+          an=${BASH_REMATCH[2]} ae=${BASH_REMATCH[3]} ad="@${BASH_REMATCH[4]} ${BASH_REMATCH[5]}"
+        else cd="@${BASH_REMATCH[4]} ${BASH_REMATCH[5]}"; fi ;;
+    esac
+  done < "$s.h"
+  is_oid "$tree" && [[ -n "$ad" && -n "$cd" ]] || return 2
+  for p in "$@"; do args+=(-p "$p"); done
+  [[ "$sign" != 1 ]] || args+=(-S)
+  GIT_AUTHOR_NAME="$an" GIT_AUTHOR_EMAIL="$ae" GIT_AUTHOR_DATE="$ad" \
+  GIT_COMMITTER_NAME="$SIGN_CN" GIT_COMMITTER_EMAIL="$SIGN_CE" GIT_COMMITTER_DATE="$cd" \
+    hgit -C "$c" commit-tree ${args[@]+"${args[@]}"} -F "$s.b" "$tree"
+}
+
+# Plan signing REF's commits that REMOTE's remote-tracking refs in clone C lack (the commits
+# secret_scan checks), oldest first. Writes no ref: the planned copies are unsigned objects
+# (for the preview and the scans); sign_apply signs them once the user has confirmed. Sets
+# SIGN_TIP (planned tip), SIGN_N (commits to sign), SIGN_REUSED (signed copies found and
+# reused) and SIGN_TODO (planned commits to sign, oldest first). Returns 1 with the reason in
+# SIGN_ERR (and SIGN_TIP=REF) if the commits can't be signed unchanged.
+sign_plan() {
+  local c="$1" remote="$2" ref="$3" d oid tree p n planned key ps
+  local IFS=$' \t\n'   # callers may split on newlines only (repo_out)
+  sign_reset
+  SIGN_TIP="$ref" SIGN_N=0 SIGN_REUSED=0 SIGN_TODO="" SIGN_ERR=""
+  d=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-sign.XXXXXX"); add_cleanup "$d"
+  hgit -C "$c" log --reverse --topo-order --format='%H %T' "$ref" --not --remotes="$remote" > "$d/range" \
+    || die "Could not list the commits to sign."
+  [[ -s "$d/range" ]] || return 0
+  SIGN_CN=$(hgit -C "$c" config user.name || true) SIGN_CE=$(hgit -C "$c" config user.email || true)
+  if [[ -z "$SIGN_CN" || -z "$SIGN_CE" ]]; then
+    SIGN_ERR="signing makes you the committer: set user.name and user.email for $c (or use --no-sign)"
+    return 1
+  fi
+  while read -r oid tree; do
+    is_oid "$oid" && is_oid "$tree" || die "Unexpected commit listing."
+    printf -v "_ST_$tree" %s 1
+  done < "$d/range"
+  # Signed copies made earlier: on REMOTE (pushed) or in refs/sandbox-signed/* (signed, push
+  # failed), never refs/remotes/sandbox/* (the agent's). Only those with a tree being signed
+  # and a signature, keyed by the id of their content without it.
+  hgit -C "$c" rev-list --boundary "$ref" --not --remotes="$remote" | sed -n 's/^-/^/p' \
+    | hgit -C "$c" log -n 5000 --format='%H %T' --remotes="$remote" --glob='refs/sandbox-signed/*' --stdin > "$d/cand" \
+    || die "Could not list the commits signed before."
+  while read -r oid tree; do
+    is_oid "$oid" && is_oid "$tree" || continue
+    n="_ST_$tree"; [[ -n "${!n:-}" ]] || continue
+    commit_split "$c" "$oid" "$d/k" && grep -qE "^($SIG_HDRS) " "$d/k.h" || continue
+    key=$({ hdr_drop "$d/k.h" "$SIG_HDRS"; printf '\n'; cat "$d/k.b"; } | hgit -C "$c" hash-object -t commit --stdin 2>/dev/null) \
+      && is_oid "$key" || continue
+    printf -v "_SK_$key" %s "$oid"
+  done < "$d/cand"
+  while read -r oid tree; do
+    commit_split "$c" "$oid" "$d/u" || die "Could not read commit $oid."
+    ps=()
+    while read -r p; do
+      is_oid "$p" || die "Unexpected parent in commit $oid."
+      n="_SP_$p"; ps+=("${!n:-$p}")
+    done < <(sed -n 's/^parent //p' "$d/u.h")
+    # The copy must differ only in its parents and committer: the signature then covers exactly
+    # the tree, author and message that were reviewed and scanned.
+    if ! planned=$(recommit "$c" "$d/u" 0 ${ps[@]+"${ps[@]}"} 2>"$d/err") || ! is_oid "$planned" \
+       || ! commit_split "$c" "$planned" "$d/p" \
+       || ! cmp -s <(hdr_drop "$d/u.h" "parent|committer|$SIG_HDRS") <(hdr_drop "$d/p.h" "parent|committer|$SIG_HDRS") \
+       || ! cmp -s "$d/u.b" "$d/p.b"; then
+      sanitize < "$d/err" | head -n 3 | sed 's/^/  /' >&2
+      SIGN_ERR="commit ${oid:0:12} can't be signed without changing it (an unusual author or committer, an encoding or mergetag header, or a message that isn't valid UTF-8). Fix it in the sandbox, or use --no-sign"
+      sign_reset; SIGN_TIP="$ref" SIGN_N=0 SIGN_REUSED=0 SIGN_TODO=""
+      return 1
+    fi
+    n="_SK_$planned"
+    if [[ -n "${!n:-}" ]]; then
+      printf -v "_SP_$oid" %s "${!n}"; SIGN_REUSED=$((SIGN_REUSED + 1))
+    else
+      printf -v "_SP_$oid" %s "$planned"; SIGN_TODO="$SIGN_TODO$planned"$'\n'; SIGN_N=$((SIGN_N + 1))
+    fi
+  done < "$d/range"
+  n="_SP_$ref"; SIGN_TIP=${!n:-$ref}
+}
+
+# Sign SIGN_TODO (sign_plan) in clone C for branch B, oldest first, each parent mapped to its
+# signed copy; check each signed commit is its planned one plus a signature. Each one is kept
+# in refs/sandbox-signed/B, so a run that fails later reuses it. Sets SIGN_TIP to the signed tip.
+sign_apply() {
+  local c="$1" b="$2" d p q s n rc ans ps i=0
+  local IFS=$' \t\n'   # callers may split on newlines only (repo_out)
+  [[ $SIGN_N -gt 0 ]] || return 0
+  d=$(mktemp -d "${TMPDIR:-/tmp}/sandbox-sign.XXXXXX"); add_cleanup "$d"
+  echo "Signing $SIGN_N commit(s) with your key (a security key: touch it each time it blinks)."
+  for p in $SIGN_TODO; do
+    i=$((i + 1))
+    commit_split "$c" "$p" "$d/p" || die "Could not read commit $p."
+    hgit -C "$c" --no-pager log -1 --no-decorate --format="  $i/$SIGN_N %s" "$p" | sanitize | cut -c 1-100
+    ps=()
+    while read -r q; do n="_SS_$q"; ps+=("${!n:-$q}"); done < <(sed -n 's/^parent //p' "$d/p.h")
+    while :; do
+      rc=0; s=$(recommit "$c" "$d/p" 1 ${ps[@]+"${ps[@]}"} 2>"$d/err") || rc=$?
+      [[ $rc -ne 0 ]] || break
+      [[ $rc -ne 2 ]] || die "Could not read commit $p to sign it."
+      sanitize < "$d/err" | tail -n 5 | sed 's/^/  /' >&2
+      echo "  Signing failed. With a security key, a missed touch shows as \"incorrect passphrase\"." >&2
+      if [[ -t 0 ]]; then
+        read -r -p "  Try again? [Y/n] " ans
+        [[ "$ans" == [nN]* ]] || continue
+      fi
+      die "Nothing pushed: signing failed. Run the same command again: the $((i - 1)) commit(s) signed so far are reused."
+    done
+    is_oid "$s" && commit_split "$c" "$s" "$d/s" && grep -qE "^($SIG_HDRS) " "$d/s.h" \
+      && cmp -s <(hdr_drop "$d/p.h" "parent|$SIG_HDRS") <(hdr_drop "$d/s.h" "parent|$SIG_HDRS") \
+      && cmp -s "$d/p.b" "$d/s.b" \
+      || die "Nothing pushed: the signed commit isn't the reviewed one plus a signature (check gpg.format and the signing program)."
+    printf -v "_SS_$p" %s "$s"
+    hgit -C "$c" update-ref -m "sandbox git-push: signed" "refs/sandbox-signed/$b" "$s" 2>/dev/null || true
+  done
+  n="_SS_$SIGN_TIP"; SIGN_TIP=${!n:-$SIGN_TIP}
 }
 
 # Push refs/remotes/sandbox/B (from `out`) of a host clone to its remote as branch B, after
 # showing what goes out and asking. Runs the user's own git in the user's own clone (their
 # remote, credentials and hooks); a plain push, so a non-fast-forward is refused by the remote.
+# With signing on (sign_enabled), the preview, scans and push are of the signed copies
+# (sign_plan), signed only once the user has confirmed (sign_apply).
 git_push() {
-  local usage="usage: sandbox git-push [-y] [-f] [--allow-leaks] [CLONE] [BRANCH...]" yes="" force="" leaks=""
-  local c b ref remote base n ans lost lease note why
+  local usage="usage: sandbox git-push [-y] [-f] [--allow-leaks] [--sign|--no-sign] [CLONE] [BRANCH...]"
+  local yes="" force="" leaks="" sign="" signing=""
+  local c b ref remote base n ans lost lease note why signote src planned
   while [[ "${1:-}" == -* ]]; do
-    case "$1" in -y|--yes) yes=1 ;; -f|--force) force=1 ;; --allow-leaks) leaks=1 ;; *) die "$usage" ;; esac
+    case "$1" in
+      -y|--yes) yes=1 ;; -f|--force) force=1 ;; --allow-leaks) leaks=1 ;;
+      --sign) sign=1 ;; --no-sign) sign=0 ;;
+      *) die "$usage" ;;
+    esac
     shift
   done
   if [[ $# -ge 1 ]] && is_clone "$1"; then host_clone "$1"; shift; else cwd_clone; fi
   c="$HOST_CLONE"
+  ! sign_enabled "$c" "$sign" || signing=1
   if [[ $# -eq 0 ]]; then
     n=$(hgit -C "$c" for-each-ref --format='%(refname)' refs/remotes/sandbox \
           | grep -vxF refs/remotes/sandbox/HEAD | sed 's|^refs/remotes/sandbox/||' || true)
@@ -1901,6 +2117,14 @@ $(printf '%s\n' "$n" | sanitize | sed 's/^/  /')"
     if [[ -n "$force" ]] && is_default_branch "$c" "$b"; then
       die "Refusing to force-push $b, the default branch of $remote. Push it without -f."
     fi
+    # From here on REF is what gets pushed: with signing, the planned signed copies.
+    SIGN_N=0 SIGN_REUSED=0
+    src=$ref
+    if [[ -n "$signing" ]]; then
+      sign_plan "$c" "$remote" "$ref" || die "Not pushing: $SIGN_ERR."
+      ref=$SIGN_TIP
+    fi
+    planned=$ref
     # Full refnames: a local branch named like origin/B (agent-chosen names) would otherwise
     # stand in for the remote's branch, and the preview would hide commits that get pushed.
     if hgit -C "$c" rev-parse -q --verify "refs/remotes/$remote/$b" >/dev/null; then base="refs/remotes/$remote/$b"
@@ -1914,6 +2138,13 @@ $(printf '%s\n' "$n" | sanitize | sed 's/^/  /')"
     else
       echo "== sandbox/$b -> $remote $b (nothing fetched from $remote to compare with)"
       hgit -C "$c" --no-pager log --no-decorate --format='%h %<(14,trunc)%an %s' -n 20 "$ref" | sanitize
+    fi
+    signote=""
+    if [[ $SIGN_N -gt 0 ]]; then
+      signote=", signing $SIGN_N commit(s)"
+      echo "  sign:    $SIGN_N commit(s) get your signature once you confirm (new commit ids)$([[ $SIGN_REUSED -eq 0 ]] || echo "; $SIGN_REUSED signed before, reused")"
+    elif [[ $SIGN_REUSED -gt 0 ]]; then
+      echo "  sign:    nothing new to sign; $SIGN_REUSED commit(s) signed before, reused"
     fi
     risky_changes "$c" "$base" "$ref"
     note=""; [[ $RISKY_N -eq 0 ]] || note=" ($RISKY_N flagged file(s) above)"
@@ -1933,10 +2164,11 @@ $(printf '%s\n' "$n" | sanitize | sed 's/^/  /')"
     fi
     if [[ -z "$yes" ]]; then
       [[ -t 0 ]] || die "Not a terminal: confirm with sandbox git-push -y."
-      if [[ -n "$force" ]]; then read -r -p "FORCE-push sandbox/$b to $remote as $b$note? [y/N] " ans
-      else read -r -p "Push sandbox/$b to $remote as $b$note? [y/N] " ans; fi
+      if [[ -n "$force" ]]; then read -r -p "FORCE-push sandbox/$b to $remote as $b$signote$note? [y/N] " ans
+      else read -r -p "Push sandbox/$b to $remote as $b$signote$note? [y/N] " ans; fi
       [[ "$ans" == [yY] || "$ans" == [yY][eE][sS] ]] || { echo "Skipped $b."; continue; }
     fi
+    if [[ $SIGN_N -gt 0 ]]; then sign_apply "$c" "$b"; ref=$SIGN_TIP; fi
     if [[ -n "$force" ]]; then
       # --force-with-lease on the commit shown above (none: the branch must not exist yet):
       # refused if the remote branch moved since (someone else pushed), so only the commits
@@ -1945,6 +2177,12 @@ $(printf '%s\n' "$n" | sanitize | sed 's/^/  /')"
         || die "Force-push of $b failed (if the remote moved: git fetch $remote, review, retry)."
     else
       git -C "$c" push "$remote" "$ref:refs/heads/$b" || die "Push of $b failed (not a fast-forward? review, then sandbox git-push -f)."
+    fi
+    # Pushed: the signed copies are on the remote now, where the next round finds them, and the
+    # local branch follows them (from what out set: the planned copies or sandbox/B).
+    if [[ -n "$signing" ]]; then
+      hgit -C "$c" update-ref -d "refs/sandbox-signed/$b" 2>/dev/null || true
+      [[ "$ref" == "$src" ]] || local_branch "$c" "$b" "$ref" "$planned" "$src"
     fi
   done
 }
@@ -2342,7 +2580,7 @@ Getting a repo in:
 Getting commits out:
   export REPO [REF...]      self-contained git bundle of REFS (default: checked-out branch)
                             -> bundles/
-  out [--all] [--lazygit] [REPO] [CLONE] [REF...]
+  out [--all] [--lazygit] [--sign|--no-sign] [REPO] [CLONE] [REF...]
                 bring the branches asked for into CLONE as refs/remotes/sandbox/* (a
                 bundle of only the commits CLONE lacks, saved in bundles/), show the new
                 commits and the changed files that can run code (CI, hooks, build files,
@@ -2351,19 +2589,25 @@ Getting commits out:
                 branch, never a name that would shadow a remote's branches (origin/x), a
                 tag or another branch. --all: every branch
                 of REPO that has commits not on CLONE's remotes yet. --lazygit: then open
-                lazygit in CLONE. To name REFs, name REPO (or CLONE) too
-  git-push [-y] [-f] [--allow-leaks] [CLONE] [BRANCH...]
+                lazygit in CLONE. To name REFs, name REPO (or CLONE) too. With signing
+                (see git-push), the local branch is the remote's signed commits plus
+                unsigned copies of the new ones: what git-push will sign
+  git-push [-y] [-f] [--allow-leaks] [--sign|--no-sign] [CLONE] [BRANCH...]
                 push sandbox/BRANCH (default: the only one) of CLONE to its remote (the
                 branch's remote, else origin) as BRANCH, after showing the commits and asking.
                 Refused if the commits contain the sandbox's own AI credentials, or what
                 gitleaks (if installed) calls a secret: --allow-leaks overrides only that.
                 Refuses a name that differs from a remote branch only in case, or matches
                 a tag. -f: force (with lease: refused if the remote branch moved since the
-                last fetch; shows the commits it replaces; never the default branch)
-  out-pipeline [--all] [-y] [-f] [--allow-leaks] [REPO] [CLONE] [BRANCH...]
+                last fetch; shows the commits it replaces; never the default branch).
+                Signing (on when CLONE has commit.gpgsign=true; --sign / --no-sign): after
+                you confirm, the commits not on the remote are signed with your key (same
+                tree, author, message; you as committer) and pushed; copies signed in an
+                earlier round are reused, so the next round is a fast-forward
+  out-pipeline [--all] [-y] [-f] [--allow-leaks] [--sign|--no-sign] [REPO] [CLONE] [BRANCH...]
                 out, then git-push for the branches that came out: every check of both,
                 each branch still shown and asked (unless -y). --all and REPO / CLONE /
-                BRANCH as for out; -y, -f, --allow-leaks as for git-push
+                BRANCH as for out; -y, -f, --allow-leaks, --sign, --no-sign as for git-push
   check REPO    advisory scan of a sandbox repo for hooks/config that would run code in host git
   REPO is a name relative to /workspace, or an absolute /workspace/NAME path in volume
   mode. In bind mode use a path under \$SANDBOX_DIR (relative paths from there or cwd).

@@ -10,7 +10,7 @@ outside any agent-controlled host directory. Code moves between the two as git b
 | `git commit`, branch, rebase, `lazygit` | sandbox | authored with your host `user.name` / `user.email` |
 | clone / fetch a **public** GitHub repo | sandbox | HTTPS, read-only |
 | clone / fetch a **private** repo | host, then `sandbox in` | the sandbox has no git credentials |
-| `sandbox git-push` | host clone, after `sandbox out` | scans commits before publishing |
+| `sandbox git-push` | host clone, after `sandbox out` | scans commits before publishing; signs them with your key if your clone signs commits |
 | `gh pr create`, reviews, CI status | host clone | `gh` isn't in the sandbox; `api.github.com` is read-only |
 | `npm` / `pip` / `cargo` installs | sandbox | registries are allowed read-only |
 | apt packages, other system tools | `sandbox/Dockerfile`, then `sandbox rebuild` | no root in the sandbox; Ubuntu mirrors aren't allowed |
@@ -167,7 +167,7 @@ left alone, and so is one that has diverged. Never moved or created either:
   another branch but for case (on macOS `KEEP` and `keep` are one file). They stay in
   `refs/remotes/sandbox/` only.
 
-`sandbox git-push [-y] [--allow-leaks] [CLONE] [BRANCH...]` pushes `sandbox/BRANCH` to the
+`sandbox git-push [-y] [-f] [--allow-leaks] [--sign|--no-sign] [CLONE] [BRANCH...]` pushes `sandbox/BRANCH` to the
 branch's remote (else `origin`) as `BRANCH`, after showing the commits, the diffstat and the
 files that can run code (as `out` does), and asking (`-y` skips the question). It scans
 every commit being pushed, and the commit messages, for secrets: a plain copy of one of the
@@ -183,8 +183,9 @@ It refuses a branch name that differs from one of the remote's branches only in 
 macOS and Windows both would be one file in everyone's clone), or that matches a tag, HEAD or
 a commit id. It is a plain push from your clone, with your credentials and hooks; a
 non-fast-forward is refused by the remote. With one `sandbox/*` branch, BRANCH is optional.
+With signing on, it pushes signed copies of the commits (see [Signing](#signing)).
 
-`sandbox out-pipeline [--all] [-y] [-f] [--allow-leaks] [REPO] [CLONE] [BRANCH...]` does both
+`sandbox out-pipeline [--all] [-y] [-f] [--allow-leaks] [--sign|--no-sign] [REPO] [CLONE] [BRANCH...]` does both
 in one go: `out` with the same arguments, then `git-push` for each branch that came out. Every
 check of both still runs, and each branch is still shown and asked about (unless `-y`). From
 a script without a terminal it stops at the question, after `out`.
@@ -202,6 +203,40 @@ not on the clone's remotes yet (handy when the agent worked on several branches,
 worktrees); copies of `main` and leftover branches are skipped and listed. To verify and
 save a self-contained bundle without importing it, use `sandbox export repo [REF...]`. `sandbox check repo` scans for hooks and config, but the agent
 can change them after the scan.
+
+#### Signing
+
+The sandbox has no signing key, so the agent's commits come out unsigned. If your clone signs
+its commits (`commit.gpgsign=true`, as git resolves it there, `includeIf` included),
+`git-push` pushes signed copies of them. `--sign` turns this on for one run, `--no-sign`
+turns it off. It only happens after you answer the question: a push you decline, or one the
+scans refuse, signs nothing. The preview and the scans already run on the copies, so the
+counts and the `-f` list of replaced commits match what is pushed.
+
+Each commit not on the remote yet is copied with the same tree, author (name, email, date) and
+message, byte for byte, then signed with your own setup (`gpg.format`, `user.signingkey`,
+`gpg.program` / `gpg.ssh.program`). The parents point to the signed copies, and you become
+the committer (`user.name` / `user.email`, the original committer date). A commit that can't
+be copied unchanged (an `encoding` or `mergetag` header, a message that isn't valid UTF-8,
+an odd author) stops the push; fix it in the sandbox or use `--no-sign`. A signature the
+agent put on a commit is never checked or kept: that commit is signed anew. With a security
+key, expect one touch per commit; a missed touch shows as "incorrect passphrase", and on a
+terminal you are asked to try again.
+
+The copies are deterministic, so they are reused. When the agent adds commits to the same
+branch, `git-push` finds the copies already on the remote, signs only the new commits, and
+pushes a fast-forward. If a push fails after signing, the signed copies wait in
+`refs/sandbox-signed/BRANCH` and the next run reuses them; a successful push removes that ref.
+Your local branch follows the signed history. With signing on (`out` takes `--sign` /
+`--no-sign` too), `out` points the local branch at what `git-push` will sign: the signed
+commits already on the remote, plus unsigned copies of the agent's new commits (same tree,
+author and message, you as committer). It stays a fast-forward of the remote branch, and
+lazygit shows only the new commits ahead of it. After the push, `git-push` moves it to the
+signed commits, so it matches the remote. As always, a branch that is checked out or is the
+default branch isn't moved; `out` / `git-push` print the command instead. The sandbox keeps
+the agent's unsigned commits: after `sandbox in`, its `origin/BRANCH` is the signed history,
+and the agent's own branch looks diverged from it there, which is expected. Commits that are
+already on the remote are never rewritten.
 
 ### Shell completion (zsh)
 
